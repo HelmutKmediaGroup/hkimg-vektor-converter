@@ -1,0 +1,645 @@
+/* HKIMG Vektor-Converter – Rechenkern (läuft im Hintergrund-Thread).
+   Ablauf: Datei lesen → Arbeitsauflösung → Hintergrund freistellen → glätten →
+   Farben reduzieren → Störpixel entfernen → je Farbebene mit dem eigenen Nachzeichner (tracer.js) in Bézierkurven umsetzen. */
+import { traceMask } from "./tracer.js";
+import { aiMask } from "./ki.js";
+import { decodeImage } from "./decoders.js";
+import { PRESETS } from "./presets.js";
+
+let JOB = 0;
+
+onmessage = async (e) => {
+  const m = e.data;
+  const id = m.id;
+  const prog = (t, p) => postMessage({ id, type: "progress", text: t, p });
+  try {
+    if (m.type === "decode") {
+      // Nur lesen (für KI-Freistellung im Hauptthread)
+      prog("Datei wird gelesen", 0.05);
+      const img = await decodeImage(m.blob, m.name);
+      const lim = m.maxSide || 4096;
+      const f = Math.min(1, lim / Math.max(img.w, img.h));
+      const blob = await toPng(img, f);
+      postMessage({ id, type: "decoded", blob, w: img.w, h: img.h });
+      return;
+    }
+    if (m.type === "trace") {
+      prog("Datei wird gelesen", 0.02);
+      const img = await decodeImage(m.blob, m.name);
+      const preview = await toPng(img, Math.min(1, 1600 / Math.max(img.w, img.h)));
+      postMessage({ id, type: "preview", blob: preview, w: img.w, h: img.h });
+      const res = await vectorize(img, m.settings, prog, m.aiMask, mask => postMessage({ id, type: "aimask", mask }));
+      const transfer = [];
+      for (const L of res.layers) transfer.push(L.ops.buffer, L.pts.buffer);
+      postMessage({ id, type: "done", result: res }, transfer);
+    }
+  } catch (err) {
+    postMessage({ id, type: "error", message: (err && err.message) || String(err) });
+  }
+};
+
+async function toPng(img, f) {
+  const c = new OffscreenCanvas(img.w, img.h);
+  c.getContext("2d").putImageData(new ImageData(img.data, img.w, img.h), 0, 0);
+  if (f >= 1) return c.convertToBlob({ type: "image/png" });
+  const w = Math.max(1, Math.round(img.w * f)), h = Math.max(1, Math.round(img.h * f));
+  const d = new OffscreenCanvas(w, h), g = d.getContext("2d");
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+  g.drawImage(c, 0, 0, w, h);
+  return d.convertToBlob({ type: "image/png" });
+}
+
+/* ---------- Bildaufbereitung ---------- */
+
+function resample(img, W, H) {
+  if (W === img.w && H === img.h) return img;
+  const c = new OffscreenCanvas(img.w, img.h);
+  c.getContext("2d").putImageData(new ImageData(img.data, img.w, img.h), 0, 0);
+  // In Stufen verkleinern bzw. vergrößern für saubere Kanten
+  let src = c, sw = img.w, sh = img.h;
+  while (sw / W > 2.2 || sh / H > 2.2) {
+    const nw = Math.max(W, Math.round(sw / 2)), nh = Math.max(H, Math.round(sh / 2));
+    const t = new OffscreenCanvas(nw, nh), g = t.getContext("2d");
+    g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+    g.drawImage(src, 0, 0, nw, nh); src = t; sw = nw; sh = nh;
+  }
+  const d = new OffscreenCanvas(W, H), g = d.getContext("2d", { willReadFrequently: true });
+  g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+  g.drawImage(src, 0, 0, W, H);
+  return { w: W, h: H, data: g.getImageData(0, 0, W, H).data };
+}
+
+// Gauß-Annäherung durch drei Boxfilter, auf einer Ebene (Uint8)
+function boxSizes(sigma) {
+  const n = 3, wIdeal = Math.sqrt((12 * sigma * sigma / n) + 1);
+  let wl = Math.floor(wIdeal); if (wl % 2 === 0) wl--;
+  const wu = wl + 2, m = Math.round((12 * sigma * sigma - n * wl * wl - 4 * n * wl - 3 * n) / (-4 * wl - 4));
+  const s = []; for (let i = 0; i < n; i++) s.push(((i < m ? wl : wu) - 1) / 2);
+  return s;
+}
+function boxH(src, dst, W, H, r) {
+  const iarr = 1 / (r + r + 1);
+  for (let y = 0; y < H; y++) {
+    const row = y * W; let acc = 0;
+    for (let x = -r - 1; x < r; x++) acc += src[row + Math.min(W - 1, Math.max(0, x))];
+    for (let x = 0; x < W; x++) {
+      acc += src[row + Math.min(W - 1, x + r)] - src[row + Math.max(0, x - r - 1)];
+      dst[row + x] = acc * iarr + 0.5;
+    }
+  }
+}
+function boxV(src, dst, W, H, r) {
+  const iarr = 1 / (r + r + 1);
+  for (let x = 0; x < W; x++) {
+    let acc = 0;
+    for (let y = -r - 1; y < r; y++) acc += src[Math.min(H - 1, Math.max(0, y)) * W + x];
+    for (let y = 0; y < H; y++) {
+      acc += src[Math.min(H - 1, y + r) * W + x] - src[Math.max(0, y - r - 1) * W + x];
+      dst[y * W + x] = acc * iarr + 0.5;
+    }
+  }
+}
+function blurPlane(p, W, H, sigma, tmp) {
+  if (sigma < 0.35) return p;
+  for (const r0 of boxSizes(sigma)) {
+    const r = Math.max(0, Math.round(r0)); if (!r) continue;
+    boxH(p, tmp, W, H, r); boxV(tmp, p, W, H, r);
+  }
+  return p;
+}
+
+const SRGB2LIN = new Float32Array(256);
+for (let i = 0; i < 256; i++) { const c = i / 255; SRGB2LIN[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+function oklab(r, g, b, out, o) {
+  const R = SRGB2LIN[r], G = SRGB2LIN[g], B = SRGB2LIN[b];
+  const l = Math.cbrt(0.4122214708 * R + 0.5363325363 * G + 0.0514459929 * B);
+  const m = Math.cbrt(0.2119034982 * R + 0.6806995451 * G + 0.1073969566 * B);
+  const s = Math.cbrt(0.0883024619 * R + 0.2817188376 * G + 0.6299787005 * B);
+  out[o] = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+  out[o + 1] = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+  out[o + 2] = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+}
+function lin2srgb(v) { v = Math.max(0, Math.min(1, v)); return Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)); }
+function oklab2rgb(L, a, b) {
+  const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+  const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+  const s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
+  return [lin2srgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+          lin2srgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+          lin2srgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)];
+}
+
+function otsu(hist, total) {
+  let sum = 0; for (let i = 0; i < 256; i++) sum += i * hist[i];
+  let sumB = 0, wB = 0, best = 0, t = 128;
+  for (let i = 0; i < 256; i++) {
+    wB += hist[i]; if (!wB) continue;
+    const wF = total - wB; if (!wF) break;
+    sumB += i * hist[i];
+    const mB = sumB / wB, mF = (sum - sumB) / wF, v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > best) { best = v; t = i; }
+  }
+  return t;
+}
+
+/* ---------- Hintergrund ---------- */
+
+function detectBackground(R, G, B, A, W, H) {
+  const idx = [];
+  for (let x = 0; x < W; x++) { idx.push(x, (H - 1) * W + x); }
+  for (let y = 1; y < H - 1; y++) { idx.push(y * W, y * W + W - 1); }
+  const bins = new Map(); let opaque = 0;
+  for (const i of idx) {
+    if (A[i] < 128) continue; opaque++;
+    const k = ((R[i] >> 3) << 10) | ((G[i] >> 3) << 5) | (B[i] >> 3);
+    bins.set(k, (bins.get(k) || 0) + 1);
+  }
+  if (opaque < idx.length * 0.5) return null; // Rand ist schon überwiegend transparent
+  let bk = 0, bc = -1; for (const [k, c] of bins) if (c > bc) { bc = c; bk = k; }
+  const cr = ((bk >> 10) << 3) + 4, cg = (((bk >> 5) & 31) << 3) + 4, cb = ((bk & 31) << 3) + 4;
+  let n = 0, sr = 0, sg = 0, sb = 0;
+  for (const i of idx) {
+    if (A[i] < 128) continue;
+    const d = (R[i] - cr) ** 2 + (G[i] - cg) ** 2 + (B[i] - cb) ** 2;
+    if (d < 32 * 32) { n++; sr += R[i]; sg += G[i]; sb += B[i]; }
+  }
+  if (n < opaque * 0.5) return null; // kein einheitlicher Hintergrund
+  return [sr / n, sg / n, sb / n];
+}
+
+function removeBackground(R, G, B, A, W, H, bg, mode, tol) {
+  const N = W * H, T2 = tol * tol;
+  const dist2 = i => (R[i] - bg[0]) ** 2 + (G[i] - bg[1]) ** 2 + (B[i] - bg[2]) ** 2;
+  const gone = new Uint8Array(N);
+  if (mode === "all") {
+    for (let i = 0; i < N; i++) if (A[i] > 0 && dist2(i) < T2) gone[i] = 1;
+  } else {
+    const st = new Int32Array(N); let sp = 0;
+    const push = i => { if (!gone[i] && A[i] > 0 && dist2(i) < T2) { gone[i] = 1; st[sp++] = i; } };
+    for (let x = 0; x < W; x++) { push(x); push((H - 1) * W + x); }
+    for (let y = 0; y < H; y++) { push(y * W); push(y * W + W - 1); }
+    while (sp) {
+      const i = st[--sp], x = i % W;
+      if (x > 0) push(i - 1); if (x < W - 1) push(i + 1);
+      if (i >= W) push(i - W); if (i < N - W) push(i + W);
+    }
+  }
+  // Weiche Kante: Übergangspixel am Rand der entfernten Fläche anteilig transparent
+  const band = new Uint8Array(N);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x; if (!gone[i]) continue;
+    for (let dy = -2; dy <= 2; dy++) { const yy = y + dy; if (yy < 0 || yy >= H) continue;
+      for (let dx = -2; dx <= 2; dx++) { const xx = x + dx; if (xx < 0 || xx >= W) continue; const j = yy * W + xx; if (!gone[j]) band[j] = 1; } }
+  }
+  const soft = tol * 1.6;
+  for (let i = 0; i < N; i++) {
+    if (gone[i]) { A[i] = 0; continue; }
+    if (band[i]) {
+      const d = Math.sqrt(dist2(i));
+      if (d < soft) {
+        const a = Math.max(0, Math.min(1, (d - tol) / (soft - tol)));
+        // Farbe von der Hintergrundfarbe „entmischen“ (kein heller Saum)
+        if (a > 0.05) { R[i] = clamp8((R[i] - (1 - a) * bg[0]) / a); G[i] = clamp8((G[i] - (1 - a) * bg[1]) / a); B[i] = clamp8((B[i] - (1 - a) * bg[2]) / a); }
+        A[i] = Math.round(A[i] * a);
+      }
+    }
+  }
+  return band;
+}
+const clamp8 = v => v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+
+/* ---------- Farbreduktion ---------- */
+
+function kmeans(samples, n, k, iters, grayOnly) {
+  // samples: Float32Array (n*3, Oklab). k-means++ Start
+  const C = new Float32Array(k * 3), d2 = new Float32Array(n).fill(Infinity);
+  let seed = 12345; const rnd = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+  let first = Math.floor(rnd() * n); C[0] = samples[first * 3]; C[1] = samples[first * 3 + 1]; C[2] = samples[first * 3 + 2];
+  let have = 1;
+  for (; have < k; have++) {
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      const o = i * 3, c = (have - 1) * 3;
+      const d = (samples[o] - C[c]) ** 2 + (samples[o + 1] - C[c + 1]) ** 2 + (samples[o + 2] - C[c + 2]) ** 2;
+      if (d < d2[i]) d2[i] = d; sum += d2[i];
+    }
+    if (sum <= 1e-9) break;
+    let r = rnd() * sum, pick = n - 1;
+    for (let i = 0; i < n; i++) { r -= d2[i]; if (r <= 0) { pick = i; break; } }
+    C[have * 3] = samples[pick * 3]; C[have * 3 + 1] = samples[pick * 3 + 1]; C[have * 3 + 2] = samples[pick * 3 + 2];
+  }
+  k = have;
+  const asg = new Uint16Array(n), acc = new Float64Array(k * 4);
+  for (let it = 0; it < iters; it++) {
+    acc.fill(0);
+    for (let i = 0; i < n; i++) {
+      const o = i * 3; let best = 0, bd = Infinity;
+      for (let c = 0; c < k; c++) { const q = c * 3; const d = (samples[o] - C[q]) ** 2 + (samples[o + 1] - C[q + 1]) ** 2 + (samples[o + 2] - C[q + 2]) ** 2; if (d < bd) { bd = d; best = c; } }
+      asg[i] = best; const a = best * 4; acc[a] += samples[o]; acc[a + 1] += samples[o + 1]; acc[a + 2] += samples[o + 2]; acc[a + 3]++;
+    }
+    let moved = 0;
+    for (let c = 0; c < k; c++) {
+      const a = c * 4; if (!acc[a + 3]) continue;
+      const nl = acc[a] / acc[a + 3], na = grayOnly ? 0 : acc[a + 1] / acc[a + 3], nb = grayOnly ? 0 : acc[a + 2] / acc[a + 3];
+      moved += Math.abs(nl - C[c * 3]) + Math.abs(na - C[c * 3 + 1]) + Math.abs(nb - C[c * 3 + 2]);
+      C[c * 3] = nl; C[c * 3 + 1] = na; C[c * 3 + 2] = nb;
+    }
+    if (moved < 1e-5) break;
+  }
+  return { C, k };
+}
+
+/* ---------- Hauptfunktion ---------- */
+
+async function vectorize(src, S, prog, cachedMask, onMask) {
+  const job = ++JOB;
+  const P = PRESETS[S.preset] || PRESETS.hoch;
+  const motiv = S.motiv || "logo";
+  const detail = (S.detail ?? 60) / 100;      // 0..1
+  const smoothK = 0.35 + 1.3 * ((S.smooth ?? 50) / 100);
+  const L0 = Math.max(src.w, src.h);
+
+  // Arbeitsauflösung: kleine Bilder hochrechnen (glatte Kurven), große begrenzen
+  const isColor = P.kind === "color" || P.kind === "gray";
+  const nCol = Math.max(2, Math.min(64, S.colors || 8));
+  let maxW = Math.round((S.limit || 3600) * (0.62 + 0.38 * detail));
+  if (isColor && nCol > 24) maxW = Math.min(maxW, Math.round(2400 + 1200 * detail));
+  const minW = Math.min(maxW, 1400 + Math.round(1000 * detail));
+  let f = 1;
+  if (L0 < minW) f = Math.min(6, minW / L0);
+  else if (L0 > maxW) f = maxW / L0;
+  const W = Math.max(1, Math.round(src.w * f)), H = Math.max(1, Math.round(src.h * f));
+  f = W / src.w;
+  prog("Arbeitsauflösung " + W + " × " + H + " px", 0.06);
+  const img = resample(src, W, H);
+  const N = W * H, d = img.data;
+  const R = new Uint8Array(N), G = new Uint8Array(N), B = new Uint8Array(N), A = new Uint8Array(N);
+  for (let i = 0, o = 0; i < N; i++, o += 4) { R[i] = d[o]; G[i] = d[o + 1]; B[i] = d[o + 2]; A[i] = d[o + 3]; }
+
+  // KI-Freistellung im Gerät
+  if (S.bg === "ai") {
+    let m = cachedMask;
+    if (!m) { m = await aiMask(src, prog); onMask && onMask({ w: m.w, h: m.h, data: m.data.slice() }); }
+    const g = new Uint8ClampedArray(m.w * m.h * 4);
+    for (let i = 0; i < m.w * m.h; i++) { g[i * 4] = g[i * 4 + 1] = g[i * 4 + 2] = m.data[i]; g[i * 4 + 3] = 255; }
+    const c = new OffscreenCanvas(m.w, m.h); c.getContext("2d").putImageData(new ImageData(g, m.w, m.h), 0, 0);
+    const d2 = new OffscreenCanvas(W, H), g2 = d2.getContext("2d", { willReadFrequently: true });
+    g2.imageSmoothingEnabled = true; g2.imageSmoothingQuality = "high"; g2.drawImage(c, 0, 0, W, H);
+    const al = g2.getImageData(0, 0, W, H).data;
+    for (let i = 0; i < N; i++) if (al[i * 4] < A[i]) A[i] = al[i * 4];
+  }
+
+  // Hintergrund
+  let band = null, bgInfo = null;
+  if (S.bg === "auto" || S.bg === "all") {
+    const bg = detectBackground(R, G, B, A, W, H);
+    if (bg) {
+      const tol = motiv === "foto" ? 28 : 40;
+      band = removeBackground(R, G, B, A, W, H, bg, S.bg, tol);
+      bgInfo = bg.map(Math.round);
+    }
+  }
+  if (job !== JOB) throw new Error("abgebrochen");
+  prog("Glätten", 0.12);
+
+  // Kanten glätten: vormultipliziert weichzeichnen (kein dunkler Rand an transparenten Stellen)
+  const sigma = P.smooth * smoothK * f;
+  const tmp = new Uint8Array(N);
+  const hasAlpha = A.some(v => v < 250);
+  const pr = new Uint8Array(N), pg = new Uint8Array(N), pb = new Uint8Array(N), pa = new Uint8Array(A);
+  for (let i = 0; i < N; i++) { const a = A[i] / 255; pr[i] = R[i] * a + 0.5; pg[i] = G[i] * a + 0.5; pb[i] = B[i] * a + 0.5; }
+  blurPlane(pr, W, H, sigma, tmp); blurPlane(pg, W, H, sigma, tmp); blurPlane(pb, W, H, sigma, tmp);
+  // Alphakante: leicht stärker glätten, dann bei 50 % schneiden → glatte Außenkontur
+  blurPlane(pa, W, H, Math.max(sigma, 0.6 * f), tmp);
+  const opaque = new Uint8Array(N); let nOpaque = 0;
+  for (let i = 0; i < N; i++) {
+    if (pa[i] >= 128) { opaque[i] = 1; nOpaque++; const k = 255 / pa[i]; R[i] = clamp8(pr[i] * k); G[i] = clamp8(pg[i] * k); B[i] = clamp8(pb[i] * k); }
+  }
+  if (!nOpaque) throw new Error("Nach dem Freistellen ist nichts mehr übrig. Hintergrund-Option auf „Beibehalten“ stellen.");
+  if (job !== JOB) throw new Error("abgebrochen");
+
+  const labels = new Uint8Array(N).fill(255);
+  let palette = []; // [r,g,b]
+  const speck = Math.max(1, Math.round(P.speck * (1.6 - 1.2 * detail) * f * f));
+
+  if (P.kind === "color" || P.kind === "gray") {
+    prog("Farben werden ermittelt", 0.18);
+    const gray = P.kind === "gray";
+    // Stichprobe (ohne Übergangssaum zum Hintergrund)
+    const target = 90000, step = Math.max(1, Math.floor(nOpaque / target));
+    const samp = new Float32Array(Math.ceil(nOpaque / step) * 3 + 3), lab = new Float32Array(3);
+    let n = 0, cnt = 0;
+    for (let i = 0; i < N; i++) {
+      if (!opaque[i]) continue;
+      if ((cnt++ % step) !== 0) continue;
+      if (band && band[i]) continue;
+      oklab(R[i], G[i], B[i], samp, n * 3);
+      if (gray) { samp[n * 3 + 1] = 0; samp[n * 3 + 2] = 0; }
+      n++;
+    }
+    if (!n) { for (let i = 0; i < N; i++) if (opaque[i]) { oklab(R[i], G[i], B[i], samp, 0); n = 1; break; } }
+    let { C, k } = kmeans(samp, n, Math.min(nCol, n), 24, gray);
+
+    // Zuordnung über Farbtabelle (6 Bit je Kanal)
+    const assignAll = () => {
+      const lut = new Int16Array(262144).fill(-1);
+      const cnts = new Float64Array(k);
+      for (let i = 0; i < N; i++) {
+        if (!opaque[i]) { labels[i] = 255; continue; }
+        const key = ((R[i] >> 2) << 12) | ((G[i] >> 2) << 6) | (B[i] >> 2);
+        let c = lut[key];
+        if (c < 0) {
+          oklab(((R[i] >> 2) << 2) + 2, ((G[i] >> 2) << 2) + 2, ((B[i] >> 2) << 2) + 2, lab, 0);
+          if (gray) { lab[1] = 0; lab[2] = 0; }
+          let bd = Infinity; c = 0;
+          for (let q = 0; q < k; q++) { const dd = (lab[0] - C[q * 3]) ** 2 + (lab[1] - C[q * 3 + 1]) ** 2 + (lab[2] - C[q * 3 + 2]) ** 2; if (dd < bd) { bd = dd; c = q; } }
+          lut[key] = c;
+        }
+        labels[i] = c; cnts[c]++;
+      }
+      return cnts;
+    };
+    let cnts = assignAll();
+
+    // Kleine Zwischenfarben (Kantenglättung des Originals) auflösen, sehr ähnliche Farben zusammenlegen
+    const pruneP = typeof P.prune === "number" ? P.prune : (P.prune ? P.prune[motiv] : 0.0005);
+    const minPix = Math.max(speck, nOpaque * pruneP * (1.25 - 0.5 * detail));
+    const mergeD = gray ? 0.025 : 0.028 * (1.2 - 0.6 * detail);
+    let keep = [];
+    for (let c = 0; c < k; c++) if (cnts[c] >= minPix) keep.push(c);
+    if (!keep.length) { let b = 0; for (let c = 1; c < k; c++) if (cnts[c] > cnts[b]) b = c; keep = [b]; }
+    keep.sort((a, b) => cnts[b] - cnts[a]);
+    const final = [];
+    for (const c of keep) {
+      let dup = false;
+      for (const q of final) { const dd = Math.sqrt((C[c * 3] - C[q * 3]) ** 2 + (C[c * 3 + 1] - C[q * 3 + 1]) ** 2 + (C[c * 3 + 2] - C[q * 3 + 2]) ** 2); if (dd < mergeD) { dup = true; break; } }
+      if (!dup) final.push(c);
+    }
+    if (final.length < k) {
+      const C2 = new Float32Array(final.length * 3);
+      final.forEach((c, j) => { C2[j * 3] = C[c * 3]; C2[j * 3 + 1] = C[c * 3 + 1]; C2[j * 3 + 2] = C[c * 3 + 2]; });
+      C = C2; k = final.length;
+      // Zentren mit den verbleibenden Farben noch einmal nachziehen
+      const r2 = kmeansRefine(samp, n, C, k, gray, 8); C = r2;
+      cnts = assignAll();
+    }
+    for (let c = 0; c < k; c++) {
+      const rgb = oklab2rgb(C[c * 3], C[c * 3 + 1], C[c * 3 + 2]);
+      if (gray) { const v = Math.round((rgb[0] + rgb[1] + rgb[2]) / 3); palette.push([v, v, v]); } else palette.push(rgb);
+    }
+    if (job !== JOB) throw new Error("abgebrochen");
+
+    // Kantensäume (Zwischenfarben aus der Kantenglättung bzw. JPEG-Artefakte) auflösen
+    if (motiv !== "foto" && k > 1) {
+      prog("Kantensäume werden aufgelöst", 0.24);
+      const maxWidth = f * (1.2 + 1.2 * (1 - detail));
+      const lab0 = rgb => { const t = new Float32Array(3); oklab(rgb[0], rgb[1], rgb[2], t, 0); if (gray) { t[1] = 0; t[2] = 0; } return t; };
+      // Mögliche Farbe hinter transparenten Stellen: entfernter Hintergrund, sonst Weiß/Schwarz (Freistell-Saum)
+      const transLab = bgInfo ? [lab0(bgInfo)] : (hasAlpha ? [lab0([255, 255, 255]), lab0([0, 0, 0])] : null);
+      let all = [...Array(k).keys()];
+      const kept = sliverColors(labels, W, H, k, maxWidth, C, transLab);
+      if (kept) {
+        regrow(labels, W, H, R, G, B, C, gray, transLab, kept);
+        const C2 = new Float32Array(kept.length * 3), pal2 = [], remap = new Uint8Array(256).fill(255);
+        kept.forEach((c, j) => { remap[c] = j; C2.set(C.subarray(c * 3, c * 3 + 3), j * 3); pal2.push(palette[c]); });
+        for (let i = 0; i < N; i++) if (labels[i] !== 255) labels[i] = remap[labels[i]];
+        C = C2; k = kept.length; palette = pal2; all = [...Array(k).keys()];
+      }
+      for (let pass = 0; pass < 3; pass++) { if (!sliverParts(labels, W, H, maxWidth, nOpaque * 0.01, C, transLab, R, G, B)) break; regrow(labels, W, H, R, G, B, C, gray, transLab, all); }
+    }
+
+    // Störpixel: Mehrheitsfilter auf der Farbkarte
+    prog("Störpixel werden entfernt", 0.26);
+    modeFilter(labels, W, H, k, motiv === "foto" ? 1 : 2);
+  } else {
+    // Schwarz-Weiß-Vorgaben
+    prog("Schwelle wird berechnet", 0.2);
+    const lum = new Uint8Array(N), hist = new Float64Array(256); let tot = 0;
+    for (let i = 0; i < N; i++) {
+      if (!opaque[i]) { lum[i] = 255; continue; }
+      const v = Math.round(0.2126 * R[i] + 0.7152 * G[i] + 0.0722 * B[i]); lum[i] = v; hist[v]++; tot++;
+    }
+    let t = otsu(hist, tot) + Math.round((S.threshold || 0) * 1.6);
+    const ink = new Uint8Array(N);
+    if (P.kind === "silhouette") {
+      // Mit transparentem Hintergrund: alles Sichtbare ist Silhouette
+      const transparentShare = 1 - nOpaque / N;
+      if (transparentShare > 0.03 || hasAlpha) { for (let i = 0; i < N; i++) ink[i] = opaque[i]; }
+      else for (let i = 0; i < N; i++) ink[i] = opaque[i] && lum[i] < t ? 1 : 0;
+    } else if (P.thr === "adaptive") {
+      // Skizze: lokale Schwelle (Bleistift, Papierstruktur)
+      const mean = new Uint8Array(lum); blurPlane(mean, W, H, 12 * f, tmp);
+      const off = 10 - (S.threshold || 0) * 0.3;
+      for (let i = 0; i < N; i++) ink[i] = opaque[i] && (lum[i] < mean[i] - off || lum[i] < Math.min(t, 90)) ? 1 : 0;
+    } else if (P.thr === "lines") {
+      t = Math.round(t * 0.82 + (S.threshold || 0) * 0.6);
+      for (let i = 0; i < N; i++) ink[i] = opaque[i] && lum[i] < t ? 1 : 0;
+    } else {
+      for (let i = 0; i < N; i++) ink[i] = opaque[i] && lum[i] < t ? 1 : 0;
+    }
+    for (let i = 0; i < N; i++) labels[i] = ink[i] ? 0 : 255;
+    palette = [[0, 0, 0]];
+    modeFilter(labels, W, H, 1, 1);
+  }
+
+  // Ebenen: größte Fläche unten. Jede Ebene enthält alle darüberliegenden Farben
+  // → keine Blitzer zwischen Flächen, Löcher bleiben echte Aussparungen.
+  const k = palette.length, area = new Float64Array(k);
+  for (let i = 0; i < N; i++) if (labels[i] !== 255) area[labels[i]]++;
+  const order = [...Array(k).keys()].filter(c => area[c] > 0).sort((a, b) => area[b] - area[a]);
+  const rank = new Uint8Array(256).fill(255); order.forEach((c, r) => rank[c] = r);
+  const rankMap = new Uint8Array(N);
+  for (let i = 0; i < N; i++) rankMap[i] = labels[i] === 255 ? 255 : rank[labels[i]];
+
+  const sm01 = (S.smooth ?? 50) / 100;
+  const topts = {
+    speck,
+    sigma: (0.75 + 0.6 * sm01) * (P.alphamax < 0.6 ? 0.8 : 1) * (P.kind === "bw" ? 0.6 + 0.4 * (1 - detail) : 1),
+    corner: 25 + 40 * P.alphamax,
+    tol: Math.max(0.55, f * (0.22 + P.opttol * 1.5)) * (0.6 + 0.8 * sm01),
+    smoothPts: (P.alphamax < 0.6 ? 1.2 : 2.2) * (0.5 + sm01) * Math.max(1, Math.sqrt(f)),
+    k: Math.max(3, Math.round(2 * Math.sqrt(f)))
+  };
+  const layers = [];
+  let subpaths = 0, nodes = 0;
+  for (let r = 0; r < order.length; r++) {
+    prog("Nachzeichnen: Farbe " + (r + 1) + " von " + order.length, 0.3 + 0.68 * (r / order.length));
+    // Begrenzungsrahmen der Maske
+    let x0 = W, y0 = H, x1 = -1, y1 = -1;
+    for (let y = 0; y < H; y++) { const row = y * W; for (let x = 0; x < W; x++) { const v = rankMap[row + x]; if (v !== 255 && v >= r) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } } }
+    if (x1 < 0) continue;
+    const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+    const mk = new Uint8Array(cw * ch);
+    for (let y = 0; y < ch; y++) {
+      const row = (y + y0) * W + x0, orow = y * cw;
+      for (let x = 0; x < cw; x++) { const v = rankMap[row + x]; mk[orow + x] = v !== 255 && v >= r ? 1 : 0; }
+    }
+    const t = traceMask(mk, cw, ch, topts);
+    if (!t.ops.length) continue;
+    const pts = new Float32Array(t.pts.length);
+    for (let i = 0; i < t.pts.length; i += 2) { pts[i] = (t.pts[i] + x0) / f; pts[i + 1] = (t.pts[i + 1] + y0) / f; }
+    for (const o of t.ops) { if (o === 0) subpaths++; else if (o !== 3) nodes++; }
+    layers.push({ rgb: palette[order[r]], ops: Uint8Array.from(t.ops), pts });
+  }
+  prog("Fertig", 1);
+  return { w: src.w, h: src.h, work: [W, H], layers, stats: { colors: layers.length, subpaths, nodes, bg: bgInfo } };
+}
+
+// Liegt Farbe p (Oklab) auf der Verbindung zwischen zwei anderen Farben? → Mischfarbe aus der Kantenglättung
+function isBlend(p, a, b, tol = 0.035) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2], L2 = dx * dx + dy * dy + dz * dz;
+  if (L2 < 1e-6) return Math.hypot(p[0] - a[0], p[1] - a[1], p[2] - a[2]) < tol + 0.005;
+  const t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy + (p[2] - a[2]) * dz) / L2;
+  if (t < 0.06 || t > 0.94) return false;
+  const d = Math.hypot(a[0] + t * dx - p[0], a[1] + t * dy - p[1], a[2] + t * dz - p[2]);
+  return d < tol + 0.02 * Math.sqrt(L2);
+}
+
+// Schmale Farbbänder (Breite unter maxWidth Arbeitspixeln) als Kantensaum erkennen.
+// Stufe 1: ganze Farben, die nur als Saum vorkommen. Stufe 2: einzelne schmale Flächen,
+// die zwischen zwei verschiedenen Nachbarn liegen (Saum zwischen Fläche A und B bzw. Hintergrund).
+function sliverColors(lab, W, H, k, maxWidth, C, transLab) {
+  const N = W * H, area = new Float64Array(k), edge = new Float64Array(k);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, v = lab[i]; if (v >= 254) continue; area[v]++;
+    if ((x > 0 && lab[i - 1] !== v) || (x < W - 1 && lab[i + 1] !== v) || (y > 0 && lab[i - W] !== v) || (y < H - 1 && lab[i + W] !== v)) edge[v]++;
+  }
+  let total = 0; for (let c = 0; c < k; c++) total += area[c];
+  const kill = new Uint8Array(k); let nk = 0;
+  for (let c = 0; c < k; c++) {
+    const width = area[c] / Math.max(1, edge[c] / 2);
+    if (!(area[c] > 0 && width < maxWidth && area[c] < total * 0.2)) continue;
+    // Nur echte Mischfarben auflösen – dünne Linien in eigener Farbe bleiben erhalten
+    const p = C.subarray(c * 3, c * 3 + 3), ends = [];
+    for (let q = 0; q < k; q++) if (q !== c && area[q] > area[c]) ends.push(C.subarray(q * 3, q * 3 + 3));
+    if (transLab) for (const t of transLab) ends.push(t);
+    let blend = false;
+    for (let i = 0; i < ends.length && !blend; i++) for (let j = i; j < ends.length && !blend; j++) if (isBlend(p, ends[i], ends[j])) blend = true;
+    if (blend) { kill[c] = 1; nk++; }
+  }
+  if (!nk || nk >= k) return null;
+  for (let i = 0; i < N; i++) if (lab[i] < 254 && kill[lab[i]]) lab[i] = 254;
+  const kept = []; for (let c = 0; c < k; c++) if (!kill[c]) kept.push(c);
+  return kept;
+}
+
+function sliverParts(lab, W, H, maxWidth, maxArea, C, transLab, R, G, B) {
+  const N = W * H, seen = new Uint8Array(N), st = new Int32Array(N), part = [];
+  let any = 0;
+  for (let s0 = 0; s0 < N; s0++) {
+    const v = lab[s0]; if (v >= 254 || seen[s0]) continue;
+    let sp = 0, n = 0, area = 0, edge = 0, nb1 = -1, nb2 = -1;
+    st[sp++] = s0; seen[s0] = 1; part.length = 0;
+    while (sp) {
+      const i = st[--sp], x = i % W; part.push(i); area++;
+      let isEdge = false;
+      const look = (q) => {
+        const u = lab[q];
+        if (u === v) { if (!seen[q]) { seen[q] = 1; st[sp++] = q; } return; }
+        isEdge = true;
+        const w2 = u === 254 ? 255 : u;
+        if (nb1 < 0) nb1 = w2; else if (w2 !== nb1 && nb2 < 0) nb2 = w2;
+      };
+      if (x > 0) look(i - 1); else { isEdge = true; }
+      if (x < W - 1) look(i + 1); else { isEdge = true; }
+      if (i >= W) look(i - W); else { isEdge = true; }
+      if (i < N - W) look(i + W); else { isEdge = true; }
+      if (isEdge) edge++;
+      n++;
+    }
+    const width = area / Math.max(1, edge / 2);
+    if (nb2 >= 0 && width < maxWidth && area < maxArea) {
+      const col = c => c === 255 ? (transLab || []) : [C.subarray(c * 3, c * 3 + 3)];
+      const A = col(nb1), B2 = col(nb2);
+      // tatsächliche Durchschnittsfarbe der Fläche (nicht die zugeordnete Palettenfarbe)
+      let sr = 0, sg = 0, sb = 0; for (const i of part) { sr += R[i]; sg += G[i]; sb += B[i]; }
+      const p = new Float32Array(3); oklab(Math.round(sr / part.length), Math.round(sg / part.length), Math.round(sb / part.length), p, 0);
+      // Saum zwischen zwei Flächen: nur wenn die eigene Farbe eine Mischung der beiden ist
+      let blend = false; for (const a of A) for (const b of B2) if (!blend && isBlend(p, a, b, 0.07)) blend = true;
+      if (blend) { for (const i of part) lab[i] = 253; any++; }
+    }
+  }
+  for (let i = 0; i < N; i++) if (lab[i] === 253) lab[i] = 254;
+  return any;
+}
+
+// Markierte Pixel (254) wellenförmig der farblich nächsten Nachbarfläche zuschlagen
+// → die Kante liegt genau zwischen den echten Farben. transLab: Farbe des entfernten Hintergrunds.
+function regrow(lab, W, H, R, G, B, C, gray, transLab, kept) {
+  const N = W * H, lab3 = new Float32Array(3);
+  const pick = (i, cands) => {
+    oklab(R[i], G[i], B[i], lab3, 0); if (gray) { lab3[1] = 0; lab3[2] = 0; }
+    let best = cands[0], bd = Infinity;
+    for (const c of cands) {
+      const q = c === 255 ? transLab[0] : C.subarray(c * 3, c * 3 + 3);
+      const d = (lab3[0] - q[0]) ** 2 + (lab3[1] - q[1]) ** 2 + (lab3[2] - q[2]) ** 2; if (d < bd) { bd = d; best = c; }
+    }
+    return best;
+  };
+  const ok = u => u < 254 || (u === 255 && transLab);
+  let cur = [];
+  for (let i = 0; i < N; i++) {
+    if (lab[i] !== 254) continue; const x = i % W;
+    if ((x > 0 && ok(lab[i - 1])) || (x < W - 1 && ok(lab[i + 1])) || (i >= W && ok(lab[i - W])) || (i < N - W && ok(lab[i + W]))) cur.push(i);
+  }
+  const mark = new Uint8Array(N);
+  while (cur.length) {
+    const assign = [];
+    for (const i of cur) {
+      const x = i % W, cands = [];
+      const add = q => { const u = lab[q]; if (ok(u) && !cands.includes(u)) cands.push(u); };
+      if (x > 0) add(i - 1); if (x < W - 1) add(i + 1); if (i >= W) add(i - W); if (i < N - W) add(i + W);
+      if (cands.length) assign.push(i, pick(i, cands));
+    }
+    for (let j = 0; j < assign.length; j += 2) lab[assign[j]] = assign[j + 1];
+    const next = [];
+    for (let j = 0; j < assign.length; j += 2) {
+      const i = assign[j], x = i % W;
+      const nb = [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i >= W ? i - W : -1, i < N - W ? i + W : -1];
+      for (const q of nb) if (q >= 0 && lab[q] === 254 && !mark[q]) { mark[q] = 1; next.push(q); }
+    }
+    for (const q of next) mark[q] = 0;
+    cur = next;
+  }
+  // Unerreichbare Reste: nächste Farbe global
+  for (let i = 0; i < N; i++) if (lab[i] === 254) lab[i] = pick(i, kept);
+}
+
+function kmeansRefine(samples, n, C, k, gray, iters) {
+  const acc = new Float64Array(k * 4);
+  for (let it = 0; it < iters; it++) {
+    acc.fill(0);
+    for (let i = 0; i < n; i++) {
+      const o = i * 3; let best = 0, bd = Infinity;
+      for (let c = 0; c < k; c++) { const q = c * 3; const dd = (samples[o] - C[q]) ** 2 + (samples[o + 1] - C[q + 1]) ** 2 + (samples[o + 2] - C[q + 2]) ** 2; if (dd < bd) { bd = dd; best = c; } }
+      const a = best * 4; acc[a] += samples[o]; acc[a + 1] += samples[o + 1]; acc[a + 2] += samples[o + 2]; acc[a + 3]++;
+    }
+    for (let c = 0; c < k; c++) { const a = c * 4; if (!acc[a + 3]) continue; C[c * 3] = acc[a] / acc[a + 3]; if (!gray) { C[c * 3 + 1] = acc[a + 1] / acc[a + 3]; C[c * 3 + 2] = acc[a + 2] / acc[a + 3]; } }
+  }
+  return C;
+}
+
+// Mehrheitsfilter 3×3: entfernt einzelne Ausreißerpixel und gezackte Säume
+function modeFilter(lab, W, H, k, passes) {
+  const cnt = new Uint16Array(257);
+  let src = lab, dst = new Uint8Array(lab.length);
+  for (let p = 0; p < passes; p++) {
+    dst.set(src);
+    for (let y = 1; y < H - 1; y++) {
+      for (let x = 1; x < W - 1; x++) {
+        const i = y * W + x, me = src[i];
+        if (me === 255) continue;
+        let n0 = 0;
+        const nb = [src[i - W - 1], src[i - W], src[i - W + 1], src[i - 1], src[i + 1], src[i + W - 1], src[i + W], src[i + W + 1]];
+        for (const v of nb) if (v === me) n0++;
+        if (n0 >= 3) continue;
+        let best = me, bc = n0;
+        for (const v of nb) { if (v === 255) continue; const c = ++cnt[v]; if (c > bc) { bc = c; best = v; } }
+        for (const v of nb) cnt[v] = 0;
+        if (best !== me && bc >= 5) dst[i] = best;
+      }
+    }
+    const t = src; src = dst; dst = t;
+  }
+  if (src !== lab) lab.set(src);
+}

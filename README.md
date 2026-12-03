@@ -1,0 +1,33 @@
+# HKIMG Vektor-Converter
+
+Rastergrafiken in Vektordateien umwandeln, direkt im Gerät, auch ohne Internet.
+
+- **Eingabe:** PNG, JPEG, JPEG 2000, JPEG XL, JPS, MPO, AVIF, BMP, TIFF, Targa, PBM/PGM/PPM (bis 300 MB je Datei, mehrere gleichzeitig)
+- **Ausgabe:** EPS, AI (PDF-kompatibel), SVG, PDF, auf Wunsch alle als ZIP
+- **Farbraum:** RGB oder CMYK (FOGRA39), Schwarz und Grau nur in K
+- **Vorgaben wie im Illustrator-Bildnachzeichner:** Hohe/Niedrige Farbtreue, 3/6/12 Farben, Graustufen, Schwarz-Weiß-Logo, Skizzengrafik, Silhouetten, Strichgrafik, Technische Zeichnung
+- **Hintergrund:** automatisch entfernen oder KI-Freistellung im Gerät (kein externer Dienst)
+
+Die App ist eine installierbare Web-App (PWA) für Android, iPhone/iPad und Windows 10/11.
+
+## Adresse
+
+`https://helmutkmediagroup.github.io/hkimg-vektor-converter/`
+
+## Online stellen
+
+Settings → Pages → Source „Deploy from a branch“ → Branch `main`, Ordner `/ (root)` → Save.
+
+## Installieren
+
+- **Android (Chrome):** Adresse öffnen → „App installieren“
+- **iPhone/iPad (Safari):** Adresse öffnen → „Teilen“ → „Zum Home-Bildschirm“
+- **Windows (Edge, Chrome):** Adresse öffnen → Installieren-Symbol in der Adressleiste
+
+## Update einspielen
+
+Neue Dateien über die alten kopieren und committen. Installierte Apps laden das Update beim nächsten Start mit Internetverbindung.
+
+## Lizenzen
+
+Alle Bausteine stehen unter freizügigen Lizenzen (keine Copyleft-Pflicht). Nachzeichner, Farbreduktion und Export sind eine eigene Entwicklung. U²-Net (Apache-2.0), ONNX Runtime Web (MIT), UTIF (MIT), JSZip (MIT), JPEG-2000-Decoder aus pdf.js (Apache-2.0), JPEG-XL-Decoder jSquash (Apache-2.0), Schriften Montserrat, Inter, IBM Plex Mono (SIL Open Font License 1.1). Details in `LIESMICH.txt`.

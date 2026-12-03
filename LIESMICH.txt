@@ -1,0 +1,86 @@
+HKIMG Vektor-Converter – App (PWA) für Android, iPhone/iPad und Windows 10/11
+=============================================================================
+
+Was die App macht
+   Rastergrafiken (PNG, JPEG, JPEG 2000, JPEG XL, JPS, MPO, AVIF, BMP, TIFF,
+   Targa, PBM/PGM/PPM) werden geglättet und als echte Vektordatei gespeichert:
+   EPS, AI (PDF-kompatibel, öffnet direkt in Illustrator), SVG oder PDF.
+   Der Hintergrund ist immer transparent. Farbraum RGB oder CMYK (FOGRA39).
+   Alles läuft direkt im Gerät. Es wird keine Datei hochgeladen.
+
+1. Hochladen (Lovable)
+   Den kompletten Ordner in  public/vektor-converter/  des Lovable-Projekts legen
+   (über das verbundene GitHub-Repository). Danach ist die App erreichbar unter
+   https://www.ihre-domain.de/vektor-converter/index.html
+   Wichtig: immer mit /index.html am Ende verlinken.
+
+1b. Hochladen (anderes Hosting)
+   Den kompletten Inhalt dieses Ordners inklusive Unterordner „vendor“ per FTP
+   oder über das Hosting-Panel nach  /vektor-converter/  kopieren.
+   Wichtig: Die Adresse muss mit https:// beginnen, sonst ist die App nicht
+   installierbar. Der Server muss .wasm-Dateien ausliefern (Standard bei
+   Lovable, Netlify, Vercel, Apache und nginx).
+
+2. Installieren
+   Android (Chrome): Adresse öffnen -> „App installieren“. Danach erscheint die
+                     App auch im Teilen-Menü: Bild teilen -> „Vektor“.
+   iPhone/iPad:      Adresse in Safari öffnen -> „Teilen“ -> „Zum Home-Bildschirm“.
+                     (ab iOS 16.4)
+   Windows 10/11:    Adresse in Edge oder Chrome öffnen -> Installieren-Symbol in
+                     der Adressleiste. Die App steht danach im Startmenü und kann
+                     über „Öffnen mit“ Bilddateien direkt annehmen.
+
+3. Bedienung
+   1. Dateien hochladen (mehrere gleichzeitig, bis 300 MB je Datei)
+   2. Motiv wählen (Logo / Illustration / Foto) und Vorgabe wie im
+      Illustrator-Bildnachzeichner: Hohe Farbtreue, Niedrige Farbtreue,
+      3/6/12 Farben, Graustufen, Schwarz-Weiß-Logo, Skizzengrafik,
+      Silhouetten, Strichgrafik, Technische Zeichnung
+   3. Hintergrund: automatisch entfernen, überall entfernen, KI-Freistellung
+      oder beibehalten
+   4. Dateiformat im Klappmenü wählen (EPS, AI, SVG, PDF) und RGB oder CMYK
+   5. Einzeln herunterladen oder alle als ZIP
+   Die Vorschau zeigt Original und Vektor nebeneinander (Regler ziehen),
+   die reine Vektoransicht und die Pfadansicht (wie Strg+Y in Illustrator).
+   Mausrad oder zwei Finger zoomen, Ziehen verschiebt.
+
+4. KI-Freistellung
+   Läuft vollständig auf dem Gerät, ohne externen Dienst und ohne Konto.
+   Das KI-Modell (U²-Net, 88 MB) liegt im Unterordner „ki“ und wird beim
+   ersten Einsatz einmalig vom eigenen Server geladen. Danach ist es im
+   Gerät gespeichert und die Freistellung funktioniert offline.
+   Wichtig: Die Ordner „ki“ und „vendor/ort“ unbedingt mit hochladen.
+
+5. Technische Hinweise
+   - Größe: 1 Pixel des Originals = 1 Punkt (72 ppi), wie in Illustrator.
+     Vektoren sind frei skalierbar.
+   - CMYK: Umrechnung nach FOGRA39 (ISO Coated v2), relativ farbmetrisch.
+     Schwarz und neutrale Grautöne werden nur in K angelegt (z. B. 0/0/0/100).
+     SVG kennt kein CMYK und wird immer in RGB gespeichert.
+   - Fotos werden als Farbflächen nachgebaut (Posterisierung). Viele Farben
+     ergeben große Dateien.
+   - Strichgrafik erzeugt gefüllte Konturen, keine Mittellinien.
+
+6. Updates
+   Neue Version einfach über die alten Dateien kopieren. Die App lädt das
+   Update beim nächsten Start mit Internetverbindung automatisch.
+
+7. Lizenzen der eingebauten Bausteine
+   Alle Bausteine stehen unter freizügigen Lizenzen (keine Copyleft-Pflicht).
+   Die App darf intern genutzt, öffentlich angeboten und verkauft werden,
+   ohne den Quelltext offenzulegen. Die Lizenzhinweise müssen erhalten bleiben.
+   - Nachzeichner, Farbreduktion, Export: eigene Entwicklung für HKIMG
+   - U²-Net (KI-Modell): Apache-2.0, Xuebin Qin u. a.
+   - ONNX Runtime Web (KI-Laufzeit): MIT, Microsoft
+   - UTIF (TIFF): MIT · JSZip (ZIP): MIT
+   - JPEG-2000-Decoder (aus pdf.js): Apache-2.0 · JPEG-XL-Decoder (jSquash): Apache-2.0
+   - CMYK-Tabelle: berechnet aus dem FOGRA39-Profil (ECI, frei verwendbar)
+   - Schriften Montserrat, Inter, IBM Plex Mono: SIL Open Font License 1.1
+
+Dateien: index.html, app.js, worker.js, tracer.js, ki.js, decoders.js,
+export.js, presets.js, cmyk-lut.js, fonts.css, manifest.webmanifest, sw.js,
+LIESMICH.txt, icon-192.png, icon-512.png, icon-maskable-512.png,
+apple-touch-icon.png, favicon-64.png,
+vendor/ (utif.mjs, jpx.mjs, jxl.mjs, jxl_dec.wasm, jszip.min.js,
+ort/ort.wasm.min.mjs, ort/ort-wasm-simd-threaded.mjs, ort/ort-wasm-simd-threaded.wasm),
+ki/u2net.onnx

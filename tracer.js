@@ -1,0 +1,281 @@
+/* HKIMG Vektor-Converter – eigener Nachzeichner (ohne Fremdlizenz).
+   1. Maske säubern (Krümel und kleine Löcher entfernen)
+   2. Maske weichzeichnen und bei 50 % schneiden (Marching Squares) → Kontur mit Subpixel-Genauigkeit
+   3. Ecken erkennen und schärfen
+   4. Zwischen den Ecken Bézierkurven nach der Methode der kleinsten Quadrate anpassen
+   Ergebnis: ops (0=M 1=L 2=C 3=Z) und pts in Maskenkoordinaten (Pixel, y nach unten). */
+
+/* ---------- 1. Maske säubern ---------- */
+function cleanMask(m, W, H, minArea) {
+  if (minArea < 2) return;
+  const N = W * H, seen = new Uint8Array(N), st = new Int32Array(N), part = [];
+  for (const val of [1, 0]) {
+    seen.fill(0);
+    for (let s = 0; s < N; s++) {
+      if (seen[s] || m[s] !== val) continue;
+      let sp = 0, border = false; part.length = 0; st[sp++] = s; seen[s] = 1;
+      while (sp) {
+        const i = st[--sp], x = i % W, y = (i - x) / W; part.push(i);
+        if (x === 0 || y === 0 || x === W - 1 || y === H - 1) border = true;
+        if (x > 0 && !seen[i - 1] && m[i - 1] === val) { seen[i - 1] = 1; st[sp++] = i - 1; }
+        if (x < W - 1 && !seen[i + 1] && m[i + 1] === val) { seen[i + 1] = 1; st[sp++] = i + 1; }
+        if (y > 0 && !seen[i - W] && m[i - W] === val) { seen[i - W] = 1; st[sp++] = i - W; }
+        if (y < H - 1 && !seen[i + W] && m[i + W] === val) { seen[i + W] = 1; st[sp++] = i + W; }
+        if (part.length > minArea && val === 1) { /* groß genug: Rest nur noch markieren */ }
+      }
+      if (part.length < minArea && (val === 1 || !border)) for (const i of part) m[i] = 1 - val;
+    }
+  }
+}
+
+/* ---------- 2. Weichzeichnen (echter Gauß, getrennt) ---------- */
+function gaussField(src, W, H, sigma) {
+  const r = Math.max(1, Math.ceil(sigma * 3)), k = new Float32Array(2 * r + 1);
+  let s = 0; for (let i = -r; i <= r; i++) { k[i + r] = Math.exp(-(i * i) / (2 * sigma * sigma)); s += k[i + r]; }
+  for (let i = 0; i < k.length; i++) k[i] /= s;
+  const tmp = new Float32Array(W * H), out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      let a = 0;
+      for (let j = -r; j <= r; j++) { const xx = x + j; if (xx >= 0 && xx < W) a += k[j + r] * src[row + xx]; }
+      tmp[row + x] = a;
+    }
+  }
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      let a = 0;
+      for (let j = -r; j <= r; j++) { const yy = y + j; if (yy >= 0 && yy < H) a += k[j + r] * tmp[yy * W + x]; }
+      out[y * W + x] = a;
+    }
+  }
+  return out;
+}
+
+/* ---------- Marching Squares ---------- */
+// Kantennummer: waagerecht (x,y)-(x+1,y) = 2*(y*W+x); senkrecht (x,y)-(x,y+1) = 2*(y*W+x)+1
+const SEG = [[], [["L", "B"]], [["B", "R"]], [["L", "R"]], [["T", "R"]], null, [["T", "B"]], [["T", "L"]],
+  [["T", "L"]], [["T", "B"]], null, [["T", "R"]], [["L", "R"]], [["B", "R"]], [["L", "B"]], []];
+function contours(F, W, H) {
+  const e2s = new Map(); // Kante → [Segment, Segment]
+  const segs = [];
+  const id = (x, y, side) => side === "T" ? 2 * (y * W + x) : side === "B" ? 2 * ((y + 1) * W + x) : side === "L" ? 2 * (y * W + x) + 1 : 2 * (y * W + x + 1) + 1;
+  const add = (a, b) => {
+    const s = segs.length >> 1; segs.push(a, b);
+    let l = e2s.get(a); if (!l) e2s.set(a, [s]); else l.push(s);
+    l = e2s.get(b); if (!l) e2s.set(b, [s]); else l.push(s);
+  };
+  for (let y = 0; y < H - 1; y++) {
+    for (let x = 0; x < W - 1; x++) {
+      const i = y * W + x;
+      const tl = F[i] > 0.5, tr = F[i + 1] > 0.5, br = F[i + W + 1] > 0.5, bl = F[i + W] > 0.5;
+      const c = (tl ? 8 : 0) | (tr ? 4 : 0) | (br ? 2 : 0) | (bl ? 1 : 0);
+      if (c === 0 || c === 15) continue;
+      let list = SEG[c];
+      if (!list) {
+        const mid = (F[i] + F[i + 1] + F[i + W + 1] + F[i + W]) / 4 > 0.5;
+        if (c === 5) list = mid ? [["T", "L"], ["B", "R"]] : [["T", "R"], ["L", "B"]];
+        else list = mid ? [["T", "R"], ["L", "B"]] : [["T", "L"], ["B", "R"]];
+      }
+      for (const [a, b] of list) add(id(x, y, a), id(x, y, b));
+    }
+  }
+  const pt = e => {
+    const v = e & 1, k = e >> 1, x = k % W, y = (k - x) / W;
+    if (!v) { const a = F[k], b = F[k + 1]; return [x + (0.5 - a) / (b - a), y]; }
+    const a = F[k], b = F[k + W]; return [x, y + (0.5 - a) / (b - a)];
+  };
+  const used = new Uint8Array(segs.length / 2), loops = [];
+  for (let s0 = 0; s0 < used.length; s0++) {
+    if (used[s0]) continue;
+    const loop = []; let s = s0, from = segs[2 * s];
+    const start = from;
+    for (let guard = 0; guard < 1e7; guard++) {
+      used[s] = 1;
+      const to = segs[2 * s] === from ? segs[2 * s + 1] : segs[2 * s];
+      const p = pt(from); loop.push(p[0], p[1]);
+      if (to === start) break;
+      const l = e2s.get(to); const nx = l[0] === s ? l[1] : l[0];
+      if (nx === undefined || used[nx]) break;
+      from = to; s = nx;
+    }
+    if (loop.length >= 6) loops.push(Float64Array.from(loop));
+  }
+  return loops;
+}
+
+/* ---------- 3./4. Ecken und Bézier-Anpassung ---------- */
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1]];
+const addv = (a, b) => [a[0] + b[0], a[1] + b[1]];
+const mul = (a, s) => [a[0] * s, a[1] * s];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1];
+const len = a => Math.hypot(a[0], a[1]);
+const norm = a => { const l = len(a) || 1; return [a[0] / l, a[1] / l]; };
+const bez = (b, t) => { const s = 1 - t; return [s * s * s * b[0][0] + 3 * s * s * t * b[1][0] + 3 * s * t * t * b[2][0] + t * t * t * b[3][0], s * s * s * b[0][1] + 3 * s * s * t * b[1][1] + 3 * s * t * t * b[2][1] + t * t * t * b[3][1]]; };
+
+function chordParam(P) {
+  const u = [0]; for (let i = 1; i < P.length; i++) u.push(u[i - 1] + len(sub(P[i], P[i - 1])));
+  const L = u[u.length - 1] || 1; return u.map(v => v / L);
+}
+function genBezier(P, u, t1, t2) {
+  const p0 = P[0], p3 = P[P.length - 1];
+  let c00 = 0, c01 = 0, c11 = 0, x0 = 0, x1 = 0;
+  for (let i = 0; i < P.length; i++) {
+    const t = u[i], s = 1 - t, b1 = 3 * t * s * s, b2 = 3 * t * t * s, b0 = s * s * s, b3 = t * t * t;
+    const A1 = mul(t1, b1), A2 = mul(t2, b2);
+    c00 += dot(A1, A1); c01 += dot(A1, A2); c11 += dot(A2, A2);
+    const tmp = sub(P[i], addv(mul(p0, b0 + b1), mul(p3, b2 + b3)));
+    x0 += dot(A1, tmp); x1 += dot(A2, tmp);
+  }
+  const det = c00 * c11 - c01 * c01;
+  let a1 = det ? (x0 * c11 - x1 * c01) / det : 0, a2 = det ? (c00 * x1 - c01 * x0) / det : 0;
+  const seg = len(sub(p3, p0)), eps = 1e-6 * seg;
+  if (a1 < eps || a2 < eps || a1 > seg * 2 || a2 > seg * 2) { a1 = a2 = seg / 3; }
+  return [p0, addv(p0, mul(t1, a1)), addv(p3, mul(t2, a2)), p3];
+}
+function maxErr(P, b, u) {
+  let m = 0, split = P.length >> 1;
+  for (let i = 1; i < P.length - 1; i++) { const d = sub(bez(b, u[i]), P[i]); const e = dot(d, d); if (e >= m) { m = e; split = i; } }
+  return [m, split];
+}
+function reparam(P, b, u) {
+  const d1 = [mul(sub(b[1], b[0]), 3), mul(sub(b[2], b[1]), 3), mul(sub(b[3], b[2]), 3)];
+  const d2 = [mul(sub(d1[1], d1[0]), 2), mul(sub(d1[2], d1[1]), 2)];
+  return u.map((t, i) => {
+    const s = 1 - t, q = bez(b, t);
+    const q1 = [s * s * d1[0][0] + 2 * s * t * d1[1][0] + t * t * d1[2][0], s * s * d1[0][1] + 2 * s * t * d1[1][1] + t * t * d1[2][1]];
+    const q2 = [s * d2[0][0] + t * d2[1][0], s * d2[0][1] + t * d2[1][1]];
+    const diff = sub(q, P[i]), num = dot(diff, q1), den = dot(q1, q1) + dot(diff, q2);
+    const n = den ? t - num / den : t; return Math.min(1, Math.max(0, n));
+  });
+}
+function fitCubic(P, t1, t2, err2, out, depth = 0) {
+  if (P.length === 2) { const d = len(sub(P[1], P[0])) / 3; out.push([P[0], addv(P[0], mul(t1, d)), addv(P[1], mul(t2, d)), P[1]]); return; }
+  let u = chordParam(P), b = genBezier(P, u, t1, t2), [e, split] = maxErr(P, b, u);
+  if (e < err2) { out.push(b); return; }
+  if (e < err2 * 9) {
+    for (let it = 0; it < 6; it++) { u = reparam(P, b, u); b = genBezier(P, u, t1, t2); [e, split] = maxErr(P, b, u); if (e < err2) { out.push(b); return; } }
+  }
+  if (depth > 40 || P.length < 4) { out.push(b); return; }
+  split = Math.max(1, Math.min(P.length - 2, split));
+  const tc = norm(sub(P[Math.max(0, split - 2)], P[Math.min(P.length - 1, split + 2)]));
+  fitCubic(P.slice(0, split + 1), t1, tc, err2, out, depth + 1);
+  fitCubic(P.slice(split), mul(tc, -1), t2, err2, out, depth + 1);
+}
+
+function lineFit(P) { // Gerade durch Punkte: [Punkt, Richtung]
+  let mx = 0, my = 0; for (const p of P) { mx += p[0]; my += p[1]; } mx /= P.length; my /= P.length;
+  let sxx = 0, sxy = 0, syy = 0; for (const p of P) { const dx = p[0] - mx, dy = p[1] - my; sxx += dx * dx; sxy += dx * dy; syy += dy * dy; }
+  const ang = 0.5 * Math.atan2(2 * sxy, sxx - syy); return [[mx, my], [Math.cos(ang), Math.sin(ang)]];
+}
+function intersect(a, b) {
+  const [p, r] = a, [q, s] = b, den = r[0] * s[1] - r[1] * s[0];
+  if (Math.abs(den) < 1e-3) return null;
+  const t = ((q[0] - p[0]) * s[1] - (q[1] - p[1]) * s[0]) / den; return [p[0] + t * r[0], p[1] + t * r[1]];
+}
+
+function resample(arr, step) {
+  const n = arr.length / 2, out = [];
+  let carry = 0;
+  for (let i = 0; i < n; i++) {
+    const ax = arr[2 * i], ay = arr[2 * i + 1], j = (i + 1) % n, bx = arr[2 * j], by = arr[2 * j + 1];
+    const L = Math.hypot(bx - ax, by - ay); let t = carry;
+    while (t < L) { out.push([ax + (bx - ax) * t / L, ay + (by - ay) * t / L]); t += step; }
+    carry = t - L;
+  }
+  return out;
+}
+// Gauß-Glättung entlang der Kontur; offene Stücke behalten ihre Endpunkte
+function smoothRun(P, sigma, closed) {
+  const n = P.length; if (sigma < 0.3 || n < 5) return P;
+  const r = Math.ceil(sigma * 2.5), w = []; for (let j = -r; j <= r; j++) w.push(Math.exp(-(j * j) / (2 * sigma * sigma)));
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!closed && (i === 0 || i === n - 1)) { out[i] = P[i]; continue; }
+    let sx = 0, sy = 0, sw = 0;
+    const rr = closed ? r : Math.min(r, i, n - 1 - i);
+    for (let j = -rr; j <= rr; j++) { const q = P[closed ? ((i + j) % n + n) % n : i + j], ww = w[j + r]; sx += q[0] * ww; sy += q[1] * ww; sw += ww; }
+    out[i] = [sx / sw, sy / sw];
+  }
+  return out;
+}
+
+function fitLoop(arr, o, ops, pts) {
+  let P = resample(arr, 1);
+  const n = P.length; if (n < 4) return 0;
+  const at = i => P[((i % n) + n) % n];
+  const k = Math.max(2, Math.min(o.k, Math.floor(n / 6)));
+  // Ecken: großer Richtungswechsel über k Punkte, lokales Maximum
+  const ang = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = norm(sub(at(i), at(i - k))), b = norm(sub(at(i + k), at(i)));
+    ang[i] = Math.acos(Math.max(-1, Math.min(1, dot(a, b))));
+  }
+  let corners = [];
+  if (n >= 4 * k) {
+    for (let i = 0; i < n; i++) {
+      if (ang[i] < o.corner) continue;
+      let isMax = true;
+      for (let j = -k; j <= k && isMax; j++) { if (!j) continue; const q = ang[((i + j) % n + n) % n]; if (q > ang[i] || (q === ang[i] && j < 0)) isMax = false; }
+      if (isMax) corners.push(i);
+    }
+  }
+  const err2 = o.tol * o.tol, out = [];
+  if (!corners.length) {
+    // geschlossene glatte Kurve: am Punkt größter Krümmung beginnen
+    let s = 0; for (let i = 1; i < n; i++) if (ang[i] > ang[s]) s = i;
+    const S = smoothRun(P, o.smooth, true);
+    const Q = []; for (let i = 0; i <= n; i++) Q.push(S[((s + i) % n + n) % n]);
+    const t = norm(sub(Q[3], S[((s - 3) % n + n) % n]));
+    fitCubic(Q, t, mul(t, -1), err2, out);
+  } else {
+    // Ecke schärfen: Schnittpunkt der Geraden davor und danach
+    const cp = corners.map(i => {
+      const A = [], B = []; for (let j = k; j <= 3 * k; j++) { A.push(at(i - j)); B.push(at(i + j)); }
+      const X = intersect(lineFit(A), lineFit(B));
+      return X && len(sub(X, at(i))) < 2.5 * k ? X : at(i);
+    });
+    for (let c = 0; c < corners.length; c++) {
+      const i0 = corners[c], i1 = c + 1 < corners.length ? corners[c + 1] : corners[0] + n;
+      let Q = [cp[c]]; for (let i = i0 + 1; i < i1; i++) Q.push(at(i)); Q.push(cp[(c + 1) % corners.length]);
+      if (Q.length < 2) continue;
+      Q = smoothRun(Q, o.smooth, false);
+      const m = Math.min(Q.length - 1, k);
+      const t1 = norm(sub(Q[m], Q[0])), t2 = norm(sub(Q[Q.length - 1 - m], Q[Q.length - 1]));
+      fitCubic(Q, t1, t2, err2, out);
+    }
+  }
+  if (!out.length) return 0;
+  ops.push(0); pts.push(out[0][0][0], out[0][0][1]);
+  let nodes = 0;
+  for (const b of out) {
+    // fast gerade → Linie
+    const ch = sub(b[3], b[0]), L = len(ch) || 1, nx = -ch[1] / L, ny = ch[0] / L;
+    const d1 = Math.abs((b[1][0] - b[0][0]) * nx + (b[1][1] - b[0][1]) * ny), d2 = Math.abs((b[2][0] - b[0][0]) * nx + (b[2][1] - b[0][1]) * ny);
+    if (d1 < o.tol * 0.35 && d2 < o.tol * 0.35) { ops.push(1); pts.push(b[3][0], b[3][1]); }
+    else { ops.push(2); pts.push(b[1][0], b[1][1], b[2][0], b[2][1], b[3][0], b[3][1]); }
+    nodes++;
+  }
+  ops.push(3);
+  return nodes;
+}
+
+/* ---------- Haupteinstieg ---------- */
+// mask: Uint8Array (1 = Fläche), opts: {speck, sigma, corner (Grad), tol (Pixel), k}
+export function traceMask(mask, W, H, opts) {
+  cleanMask(mask, W, H, opts.speck);
+  const pad = Math.ceil(opts.sigma * 3) + 2, PW = W + 2 * pad, PH = H + 2 * pad;
+  const src = new Float32Array(PW * PH);
+  for (let y = 0; y < H; y++) { const r = y * W, o = (y + pad) * PW + pad; for (let x = 0; x < W; x++) src[o + x] = mask[r + x]; }
+  const F = opts.sigma > 0.05 ? gaussField(src, PW, PH, opts.sigma) : src;
+  const loops = contours(F, PW, PH);
+  const ops = [], pts = [], o = { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.smoothPts ?? 2 };
+  for (const L of loops) {
+    // Fläche der Kontur (Krümel aus dem Weichzeichnen verwerfen)
+    let a = 0; for (let i = 0, n = L.length / 2; i < n; i++) { const j = (i + 1) % n; a += L[2 * i] * L[2 * j + 1] - L[2 * j] * L[2 * i + 1]; }
+    if (Math.abs(a / 2) < Math.max(1, opts.speck * 0.5)) continue;
+    for (let i = 0; i < L.length; i++) L[i] -= pad - 0.5;
+    fitLoop(L, o, ops, pts);
+  }
+  return { ops, pts };
+}
