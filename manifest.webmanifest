@@ -3,19 +3,38 @@
   "short_name": "Vektor",
   "description": "Rastergrafiken in Vektordateien umwandeln: EPS, AI, SVG und PDF, RGB oder CMYK, mit transparentem Hintergrund.",
   "lang": "de",
-  "id": "./index.html",
+  "id": "/hkimg-vektor-converter/",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
   "background_color": "#122642",
   "theme_color": "#122642",
-  "categories": ["business", "productivity", "graphics"],
+  "categories": [
+    "business",
+    "productivity",
+    "graphics"
+  ],
   "file_handlers": [
     {
       "action": "./index.html",
       "accept": {
-        "image/*": [".png", ".jpg", ".jpeg", ".bmp", ".avif", ".webp", ".tif", ".tiff", ".tga", ".jxl", ".jp2", ".pbm", ".pgm", ".ppm"]
+        "image/*": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".bmp",
+          ".avif",
+          ".webp",
+          ".tif",
+          ".tiff",
+          ".tga",
+          ".jxl",
+          ".jp2",
+          ".pbm",
+          ".pgm",
+          ".ppm"
+        ]
       }
     }
   ],
@@ -23,11 +42,35 @@
     "action": "./index.html",
     "method": "POST",
     "enctype": "multipart/form-data",
-    "params": { "files": [{ "name": "files", "accept": ["image/*"] }] }
+    "params": {
+      "files": [
+        {
+          "name": "files",
+          "accept": [
+            "image/*"
+          ]
+        }
+      ]
+    }
   },
   "icons": [
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
   ]
 }

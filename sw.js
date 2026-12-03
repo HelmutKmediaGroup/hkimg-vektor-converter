@@ -1,5 +1,5 @@
-/* HKIMG Vektor-Converter – Offline-Cache. Version 1c62d01f */
-const CACHE = "hkimg-vektor-1c62d01f";
+/* HKIMG Vektor-Converter – Offline-Cache. Version 2026-12-03b */
+const CACHE = "hkimg-vektor-20261203b";
 const KI_CACHE = "hkimg-vektor-ki";
 const FILES = ["index.html", "app.js", "worker.js", "tracer.js", "ki.js", "decoders.js", "export.js", "presets.js", "cmyk-lut.js", "fonts.css", "manifest.webmanifest",
   "vendor/utif.mjs", "vendor/jpx.mjs", "vendor/jxl.mjs", "vendor/jxl_dec.wasm", "vendor/jszip.min.js",
@@ -36,7 +36,11 @@ self.addEventListener("fetch", e => {
     return;
   }
   if (url.origin !== location.origin) return;
-  // Seite: erst Netz (für Updates), sonst Cache. Dateien: erst Cache.
+  // Seite und Manifest: erst Netz (für Updates), sonst Cache. Übrige Dateien: erst Cache.
+  if (url.pathname.endsWith("/manifest.webmanifest")) {
+    e.respondWith(fetch(r).then(res => { const cp = res.clone(); caches.open(CACHE).then(c => c.put(r, cp)); return res; }).catch(() => caches.match(r)));
+    return;
+  }
   if (r.mode === "navigate") {
     e.respondWith(fetch(r).then(res => { const cp = res.clone(); caches.open(CACHE).then(c => c.put("index.html", cp)); return res; }).catch(() => caches.match("index.html")));
     return;
