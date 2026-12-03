@@ -390,7 +390,7 @@ async function saveFile(filename, blob) {
       await navigator.share({ files: [file], title: filename }); toast(`Bereit: ${filename}`); return;
     }
   } catch (e) { if (e && e.name === "AbortError") { toast("Abgebrochen."); return; } }
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; document.body.appendChild(a); a.click();
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = filename; a.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden"; document.body.appendChild(a); a.click({ preventScroll: true });
   setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500); toast(`Gespeichert: ${filename}`);
 }
 const outName = f => baseName(f.name) + "." + FORMATS[S.fmt].ext;

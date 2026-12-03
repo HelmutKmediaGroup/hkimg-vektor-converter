@@ -61,7 +61,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 /* Arbeitsfläche */
 .app{max-width:1560px;margin:0 auto;padding-block:20px 40px;padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));display:grid;grid-template-columns:minmax(0,430px) minmax(0,1fr);gap:20px;align-items:start}
 @media (max-width:1020px){.app{grid-template-columns:minmax(0,1fr)}}
-.form{display:flex;flex-direction:column;gap:12px;min-width:0}
+.form{position:relative;display:flex;flex-direction:column;gap:12px;min-width:0}
 .sec{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px 16px 18px}
 .sec-h{display:flex;align-items:baseline;gap:10px;margin-bottom:12px}
 .sec-h h2{font-family:var(--f-display);font-size:13px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin:0}
@@ -79,7 +79,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .inp select{appearance:none;padding-right:30px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 15px) 52%,calc(100% - 10px) 52%;background-size:5px 5px;background-repeat:no-repeat;cursor:pointer}
 .inp select.big{font-weight:600;font-size:15px;padding:11px 12px}
 
-.seg{display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:4px}
+.seg{position:relative;display:grid;grid-template-columns:1fr 1fr;gap:6px;background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:4px}
 .seg.three{grid-template-columns:repeat(3,minmax(0,1fr))}
 .seg input{position:absolute;opacity:0;pointer-events:none}
 .seg label{display:flex;flex-direction:column;gap:2px;padding:9px 10px;border-radius:7px;cursor:pointer;transition:background .2s,color .2s,box-shadow .2s;min-width:0}
@@ -225,8 +225,9 @@ button,input,select,textarea{font:inherit;color:inherit}
 
 /* Desktop: Formular mit eigener Scrollschiene, Vorschau bleibt stehen */
 @media (min-width:1021px){
-  html,body{height:100%;overflow:hidden}
-  body{display:flex;flex-direction:column;overflow:hidden}
+  /* Ganze App über die Schiebeleiste rechts verschiebbar (z. B. nach einem Download wieder nach oben) */
+  html{overflow-y:scroll}
+  body{display:flex;flex-direction:column;height:100vh;min-height:640px}
   .top{flex:none}
   .app{flex:1 1 auto;min-height:0;width:100%;grid-template-rows:minmax(0,1fr);align-items:stretch;padding-block:20px 0}
   .form{overflow-y:auto;min-height:0;padding:0 10px 28px 0;scrollbar-gutter:stable;overscroll-behavior:contain}
@@ -249,6 +250,11 @@ button,input,select,textarea{font:inherit;color:inherit}
 .form::-webkit-scrollbar-track{background:transparent}
 .form::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:10px;border:2px solid var(--bg)}
 .form::-webkit-scrollbar-thumb:hover{background:var(--accent)}
+html{scrollbar-width:auto;scrollbar-color:#31b7bc var(--bg)}
+html::-webkit-scrollbar{width:14px}
+html::-webkit-scrollbar-track{background:var(--bg)}
+html::-webkit-scrollbar-thumb{background:#31b7bc;border-radius:10px;border:3px solid var(--bg)}
+html::-webkit-scrollbar-thumb:hover{background:#45c7cc}
 </style>
 </head>
 <body>
