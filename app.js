@@ -276,8 +276,10 @@ function notes() {
   if (S.bg === "ai") n.push(["info", "KI-Freistellung läuft direkt auf diesem Gerät. Beim ersten Einsatz wird das Modell (88 MB) einmalig vom eigenen Server geladen, danach funktioniert sie offline."]);
   if (S.motiv === "foto" && (PRESETS[S.preset].kind === "color") && S.colors > 32) n.push(["warn", "Fotos werden als Farbflächen nachgebaut. Viele Farben ergeben große Dateien und lange Rechenzeiten."]);
   if (SEL && SEL.status === "done" && SEL.model.stats.nodes > 150000) n.push(["warn", `Sehr viele Ankerpunkte (${fmtN(SEL.model.stats.nodes)}). Für Druck und Web besser weniger Farben oder weniger Detailtiefe.`]);
+  if (SEL && SEL.status === "done" && S.motiv !== "foto" && SEL.model.stats.photoLike) n.push(["warn", 'Diese Vorlage wirkt wie ein Foto (Farbverläufe, Körnung). Mit Motiv „Foto“ werden kleine Farbdetails genauer übernommen. <button type="button" class="note-btn" id="to-foto">Auf „Foto“ umstellen</button>']);
   if (S.preset === "strich") n.push(["info", "Strichgrafik erzeugt gefüllte Konturen (keine Mittellinien). Linienstärken bleiben exakt erhalten."]);
   $("notes").innerHTML = n.map(([t, x]) => `<div class="note ${t}">${NI[t === "warn" ? "warn" : "info"]}<span>${x}</span></div>`).join("");
+  const tf = $("to-foto"); if (tf) tf.onclick = () => { const r = document.querySelector("input[name=motiv][value=foto]"); r.checked = true; r.dispatchEvent(new Event("change")); };
 }
 
 /* ---------- Vorschau: Zoom, Verschieben, Vergleich ---------- */

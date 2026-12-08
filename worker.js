@@ -253,6 +253,7 @@ function kmeans(samples, n, k, iters, grayOnly) {
 
 async function vectorize(src, S, prog, cachedMask, onMask) {
   const job = ++JOB;
+  refinePalette.noise = 0;
   const P = PRESETS[S.preset] || PRESETS.hoch;
   const motiv = S.motiv || "logo";
   const detail = (S.detail ?? 60) / 100;      // 0..1
@@ -301,6 +302,9 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
   }
   if (job !== JOB) throw new Error("abgebrochen");
   prog("Glätten", 0.12);
+  // Unveränderte Farben für Flächenfarbe und Kantenlage aufheben
+  const R0 = R.slice(), G0 = G.slice(), B0 = B.slice(), A0 = A.slice();
+  const precise = motiv !== "foto";
 
   // Kanten glätten: vormultipliziert weichzeichnen (kein dunkler Rand an transparenten Stellen)
   const sigma = P.smooth * smoothK * f;
@@ -319,6 +323,7 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
   if (job !== JOB) throw new Error("abgebrochen");
 
   const labels = new Uint8Array(N).fill(255);
+  let bwThr = null;
   let palette = []; // [r,g,b]
   const speck = Math.max(1, Math.round(P.speck * (1.6 - 1.2 * detail) * f * f));
 
@@ -339,6 +344,29 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     }
     if (!n) { for (let i = 0; i < N; i++) if (opaque[i]) { oklab(R[i], G[i], B[i], samp, 0); n = 1; break; } }
     let { C, k } = kmeans(samp, n, Math.min(nCol, n), 24, gray);
+    // Kleine, aber deutlich andere Farben (z. B. farbiges Logo auf großer Fläche) nicht verlieren:
+    // Stichproben weit weg von allen Zentren getrennt clustern und als eigene Farben aufnehmen
+    const distinct = new Set();
+    if (!gray && n > 50) {
+      const far = [];
+      for (let i = 0; i < n; i++) {
+        let bd = Infinity; for (let q = 0; q < k; q++) { const dd = (samp[i * 3] - C[q * 3]) ** 2 + (samp[i * 3 + 1] - C[q * 3 + 1]) ** 2 + (samp[i * 3 + 2] - C[q * 3 + 2]) ** 2; if (dd < bd) bd = dd; }
+        if (bd > 0.085 * 0.085) far.push(i);
+      }
+      const minFar = Math.max(12, n * 0.0006);
+      if (far.length >= minFar) {
+        const fs = new Float32Array(far.length * 3); far.forEach((i, j) => fs.set(samp.subarray(i * 3, i * 3 + 3), j * 3));
+        const r = kmeans(fs, far.length, Math.min(6, Math.floor(far.length / minFar)), 16, false);
+        const cntF = new Float64Array(r.k);
+        for (let j = 0; j < far.length; j++) { let b = 0, bd = Infinity; for (let q = 0; q < r.k; q++) { const dd = (fs[j * 3] - r.C[q * 3]) ** 2 + (fs[j * 3 + 1] - r.C[q * 3 + 1]) ** 2 + (fs[j * 3 + 2] - r.C[q * 3 + 2]) ** 2; if (dd < bd) { bd = dd; b = q; } } cntF[b]++; }
+        const add = []; for (let q = 0; q < r.k; q++) if (cntF[q] >= minFar) add.push(q);
+        if (add.length) {
+          const C2 = new Float32Array((k + add.length) * 3); C2.set(C.subarray(0, k * 3));
+          add.forEach((q, j) => { C2.set(r.C.subarray(q * 3, q * 3 + 3), (k + j) * 3); distinct.add(k + j); });
+          C = C2; k += add.length;
+        }
+      }
+    }
 
     // Zuordnung über Farbtabelle (6 Bit je Kanal)
     const assignAll = () => {
@@ -366,7 +394,18 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     const minPix = Math.max(speck, nOpaque * pruneP * (1.25 - 0.5 * detail));
     const mergeD = gray ? 0.025 : 0.028 * (1.2 - 0.6 * detail);
     let keep = [];
-    for (let c = 0; c < k; c++) if (cnts[c] >= minPix) keep.push(c);
+    const big = []; for (let c = 0; c < k; c++) if (cnts[c] >= minPix) big.push(c);
+    const farFromBig = c => { let m = Infinity; for (const q of big) m = Math.min(m, Math.hypot(C[c * 3] - C[q * 3], C[c * 3 + 1] - C[q * 3 + 1], C[c * 3 + 2] - C[q * 3 + 2])); return m; };
+    const W3 = [1, 0, 0]; // Oklab Weiß (Saum zu weißem/transparentem Grund)
+    const blendOfBig = c => { const p = C.subarray(c * 3, c * 3 + 3), ends = big.map(q => C.subarray(q * 3, q * 3 + 3)).concat([W3]);
+      for (let a = 0; a < ends.length; a++) for (let b = a + 1; b < ends.length; b++) if (isBlend(p, ends[a], ends[b], 0.03)) return true; return false; };
+    // Mittlere Dicke je Farbe (Fläche/Rand): Kantensäume sind 1–2 Pixel dünn, echte Flächen dicker
+    const perim = new Float64Array(k);
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) { const i = y * W + x, c = labels[i]; if (c === 255) continue; if (labels[i - 1] !== c || labels[i + 1] !== c || labels[i - W] !== c || labels[i + W] !== c) perim[c]++; }
+    const thick = c => perim[c] ? 2 * cnts[c] / perim[c] : 99;
+    // Kleine Farben behalten, wenn sie sich deutlich von allen großen Flächenfarben unterscheiden (kleines farbiges Logo, Schrift)
+    const minSmall = Math.max(speck * 6, nOpaque * 0.00015);
+    for (let c = 0; c < k; c++) if (cnts[c] >= minPix || (cnts[c] >= minSmall && (distinct.has(c) || (farFromBig(c) >= 0.06 && (!blendOfBig(c) || thick(c) >= 2.2 * f + 1))))) keep.push(c);
     if (!keep.length) { let b = 0; for (let c = 1; c < k; c++) if (cnts[c] > cnts[b]) b = c; keep = [b]; }
     keep.sort((a, b) => cnts[b] - cnts[a]);
     const final = [];
@@ -411,6 +450,9 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     // Störpixel: Mehrheitsfilter auf der Farbkarte
     prog("Störpixel werden entfernt", 0.26);
     modeFilter(labels, W, H, k, motiv === "foto" ? 1 : 2);
+    // Flächenfarbe aus der ruhigen Flächenmitte (Median der Originalpixel), nahe Weiß/Schwarz/Grau einrasten
+    prog("Farben werden genau bestimmt", 0.28);
+    palette = refinePalette(labels, W, H, palette, R0, G0, B0, gray, motiv !== "foto");
   } else {
     // Schwarz-Weiß-Vorgaben
     prog("Schwelle wird berechnet", 0.2);
@@ -440,6 +482,13 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     for (let i = 0; i < N; i++) labels[i] = ink[i] ? 0 : 255;
     palette = [[0, 0, 0]];
     modeFilter(labels, W, H, 1, 1);
+    // Kantenlage aus der Helligkeit (Schwelle = 50 %), nicht bei lokaler Schwelle
+    if (P.thr !== "adaptive" && !(P.kind === "silhouette" && (hasAlpha || 1 - nOpaque / N > 0.03))) {
+      const hi = new Float64Array(256), hp = new Float64Array(256); let ni = 0, np = 0;
+      for (let i = 0; i < N; i++) { if (!opaque[i]) continue; if (ink[i]) { hi[lum[i]]++; ni++; } else { hp[lum[i]]++; np++; } }
+      const med = (h, n) => { let s = 0; for (let v = 0; v < 256; v++) { s += h[v]; if (s * 2 >= n) return v; } return 255; };
+      if (ni && np) bwThr = { t, ink: Math.min(t - 8, med(hi, ni)), paper: Math.max(t + 8, med(hp, np)) };
+    }
   }
 
   // Ebenen: größte Fläche unten. Jede Ebene enthält alle darüberliegenden Farben
@@ -452,7 +501,18 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
   for (let i = 0; i < N; i++) rankMap[i] = labels[i] === 255 ? 255 : rank[labels[i]];
 
   const sm01 = (S.smooth ?? 50) / 100;
-  const topts = {
+  // Verrauschte Vorlagen (JPEG) stärker glätten, saubere (PNG) fast gar nicht
+  const noisy = Math.max(0, Math.min(1, ((refinePalette.noise || 0) - 0.4) / 1.2)) * Math.min(1, L0 / 600);
+  const topts = precise ? {
+    speck, precise: true,
+    sigma: (S.fsig ?? (0.3 + 0.25 * noisy)) * f,
+    corner: 30 + 25 * (P.alphamax - 0.45) + 20 * sm01 + 15 * noisy,
+    tol: Math.max(0.35, f * (S.ftol ?? (0.12 + P.opttol * 0.8 + 0.12 * noisy))) * (0.7 + 0.6 * sm01),
+    lineTol: Math.max(0.5, f * 0.3),
+    snapTan: 0.026, snapMin: 6 * f,
+    smoothPts: (S.fsm ?? (0.5 + 3 * noisy)) * (0.4 + 1.2 * sm01) * f + 0.6,
+    k: Math.max(3, Math.round(1.6 * Math.sqrt(f)))
+  } : {
     speck,
     sigma: (0.75 + 0.6 * sm01) * (P.alphamax < 0.6 ? 0.8 : 1) * (P.kind === "bw" ? 0.6 + 0.4 * (1 - detail) : 1),
     corner: 25 + 40 * P.alphamax,
@@ -468,13 +528,15 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     let x0 = W, y0 = H, x1 = -1, y1 = -1;
     for (let y = 0; y < H; y++) { const row = y * W; for (let x = 0; x < W; x++) { const v = rankMap[row + x]; if (v !== 255 && v >= r) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } } }
     if (x1 < 0) continue;
+    x0 = Math.max(0, x0 - 3); y0 = Math.max(0, y0 - 3); x1 = Math.min(W - 1, x1 + 3); y1 = Math.min(H - 1, y1 + 3);
     const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
     const mk = new Uint8Array(cw * ch);
     for (let y = 0; y < ch; y++) {
       const row = (y + y0) * W + x0, orow = y * cw;
       for (let x = 0; x < cw; x++) { const v = rankMap[row + x]; mk[orow + x] = v !== 255 && v >= r ? 1 : 0; }
     }
-    const t = traceMask(mk, cw, ch, topts);
+    const field = !precise ? null : bwThr ? bwField(rankMap, x0, y0, cw, ch, W, R0, G0, B0, A0, bwThr) : P.kind === "bw" || P.kind === "silhouette" ? null : edgeField(rankMap, r, x0, y0, cw, ch, W, H, R0, G0, B0, A0, order.map(c => palette[c]));
+    const t = traceMask(mk, cw, ch, topts, field);
     if (!t.ops.length) continue;
     const pts = new Float32Array(t.pts.length);
     for (let i = 0; i < t.pts.length; i += 2) { pts[i] = (t.pts[i] + x0) / f; pts[i + 1] = (t.pts[i + 1] + y0) / f; }
@@ -482,7 +544,106 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     layers.push({ rgb: palette[order[r]], ops: Uint8Array.from(t.ops), pts });
   }
   prog("Fertig", 1);
-  return { w: src.w, h: src.h, work: [W, H], layers, stats: { colors: layers.length, subpaths, nodes, bg: bgInfo } };
+  return { w: src.w, h: src.h, work: [W, H], layers, stats: { photoLike: (refinePalette.noise || 0) > 2 && layers.length >= 10, noise: +(refinePalette.noise || 0).toFixed(2), colors: layers.length, subpaths, nodes, bg: bgInfo } };
+}
+
+// Flächenfarbe je Farbe: Median der Originalpixel, deren 5×5-Umgebung dieselbe Farbe hat
+function refinePalette(lab, W, H, pal, R0, G0, B0, gray, snap) {
+  const k = pal.length, hr = [], hg = [], hb = [], inner = new Uint32Array(k);
+  for (let c = 0; c < k; c++) { hr.push(new Uint32Array(256)); hg.push(new Uint32Array(256)); hb.push(new Uint32Array(256)); }
+  const all = hr.map(() => [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)]), cntAll = new Uint32Array(k);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, c = lab[i]; if (c === 255) continue;
+    all[c][0][R0[i]]++; all[c][1][G0[i]]++; all[c][2][B0[i]]++; cntAll[c]++;
+    if (x < 2 || y < 2 || x >= W - 2 || y >= H - 2) continue;
+    let ok = true;
+    for (let dy = -2; dy <= 2 && ok; dy++) { const row = i + dy * W; for (let dx = -2; dx <= 2; dx++) if (lab[row + dx] !== c) { ok = false; break; } }
+    if (!ok) continue;
+    hr[c][R0[i]]++; hg[c][G0[i]]++; hb[c][B0[i]]++; inner[c]++;
+  }
+  const med = (h, n) => { let s = 0; for (let v = 0; v < 256; v++) { s += h[v]; if (s * 2 >= n) return v; } return 255; };
+  // Rauschen: mittlere Abweichung der Flächenpixel vom Median (JPEG-Artefakte, Körnung)
+  let nsum = 0, ncnt = 0;
+  for (let c = 0; c < k; c++) {
+    if (inner[c] < 30) continue;
+    const m = [med(hr[c], inner[c]), med(hg[c], inner[c]), med(hb[c], inner[c])];
+    for (const [h, mm] of [[hr[c], m[0]], [hg[c], m[1]], [hb[c], m[2]]]) for (let v = 0; v < 256; v++) if (h[v]) { nsum += h[v] * Math.abs(v - mm); ncnt += h[v]; }
+  }
+  refinePalette.noise = ncnt ? nsum / ncnt : 0;
+  return pal.map((p, c) => {
+    let rgb;
+    if (inner[c] >= 30) rgb = [med(hr[c], inner[c]), med(hg[c], inner[c]), med(hb[c], inner[c])];
+    else if (cntAll[c] >= 30) rgb = [med(all[c][0], cntAll[c]), med(all[c][1], cntAll[c]), med(all[c][2], cntAll[c])];
+    else return p;
+    if (gray) { const v = Math.round((rgb[0] + rgb[1] + rgb[2]) / 3); rgb = [v, v, v]; }
+    if (snap) {
+      const mx = Math.max(...rgb), mn = Math.min(...rgb);
+      if (mn >= 247) rgb = [255, 255, 255];
+      else if (mx <= 8) rgb = [0, 0, 0];
+      else if (mx - mn <= 4) { const v = Math.round((rgb[0] + rgb[1] + rgb[2]) / 3); rgb = [v, v, v]; }
+    }
+    return rgb;
+  });
+}
+
+// Schwarz-Weiß: Feld aus der Helligkeit, Schwelle liegt bei 0,5
+function bwField(rankMap, x0, y0, cw, ch, W, R0, G0, B0, A0, T) {
+  const F = new Float32Array(cw * ch);
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const j = (y + y0) * W + x + x0, l = 0.2126 * R0[j] + 0.7152 * G0[j] + 0.0722 * B0[j];
+    let v = l < T.t ? 0.5 + 0.5 * Math.min(1, (T.t - l) / (T.t - T.ink)) : 0.5 - 0.5 * Math.min(1, (l - T.t) / (T.paper - T.t));
+    if (A0[j] < 250) v *= A0[j] / 255;
+    // Topologie bleibt bei der bereinigten Maske (Störpixel sind schon entfernt)
+    const m = rankMap[j] !== 255;
+    if (m !== v > 0.5) v = m ? 0.55 : 0.45;
+    F[y * cw + x] = v;
+  }
+  return F;
+}
+
+// Kantenfeld für eine Ebene: 1 innen, 0 außen; an Kanten der Mischanteil zwischen Innen- und Außenfarbe
+// (aus den Originalpixeln) → Kontur liegt genau dort, wo das Original die Kante hat.
+function edgeField(rankMap, r, x0, y0, cw, ch, W, H, R0, G0, B0, A0, palR) {
+  const F = new Float32Array(cw * ch);
+  const isIn = j => { const v = rankMap[j]; return v !== 255 && v >= r; };
+  for (let y = 0; y < ch; y++) {
+    const gy = y + y0;
+    for (let x = 0; x < cw; x++) {
+      const gx = x + x0, j = gy * W + gx, own = isIn(j);
+      let best = -1, bestRes = Infinity;
+      const cr = R0[j], cg = G0[j], cb = B0[j], a = A0[j] / 255;
+      for (let dy = -2; dy <= 2; dy++) {
+        const yy = gy + dy; if (yy < 0 || yy >= H) continue;
+        for (let dx = -2; dx <= 2; dx++) {
+          const xx = gx + dx; if (xx < 0 || xx >= W || (!dx && !dy)) continue;
+          const q = yy * W + xx; if (isIn(q) === own) continue;
+          // Gegenseite gefunden: Mischanteil bestimmen
+          const inL = own ? rankMap[j] : rankMap[q], outL = own ? rankMap[q] : rankMap[j];
+          let t, res;
+          if (outL === 255) { t = a; res = 0; }
+          else {
+            const ci = palR[inL], co = palR[outL];
+            const d0 = ci[0] - co[0], d1 = ci[1] - co[1], d2 = ci[2] - co[2], dd = d0 * d0 + d1 * d1 + d2 * d2;
+            if (dd < 400) { t = own ? 0.75 : 0.25; res = 1e6; }
+            else {
+              const e0 = cr - co[0], e1 = cg - co[1], e2 = cb - co[2];
+              t = (e0 * d0 + e1 * d1 + e2 * d2) / dd;
+              const f0 = e0 - t * d0, f1 = e1 - t * d1, f2 = e2 - t * d2;
+              res = f0 * f0 + f1 * f1 + f2 * f2;
+              if (a < 0.98) t *= a;
+            }
+          }
+          if (res < bestRes) { bestRes = res; best = t; }
+        }
+      }
+      let v;
+      if (best < 0 && bestRes === Infinity) v = own ? 1 : 0;
+      else if (bestRes > 1600) v = own ? 0.75 : 0.25;   // passt nicht in die Mischung (Rauschen, dritte Farbe)
+      else v = best < 0 ? 0 : best > 1 ? 1 : best;
+      F[y * cw + x] = v;
+    }
+  }
+  return F;
 }
 
 // Liegt Farbe p (Oklab) auf der Verbindung zwischen zwei anderen Farben? → Mischfarbe aus der Kantenglättung

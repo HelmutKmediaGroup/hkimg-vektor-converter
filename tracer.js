@@ -56,7 +56,7 @@ function gaussField(src, W, H, sigma) {
 // Kantennummer: waagerecht (x,y)-(x+1,y) = 2*(y*W+x); senkrecht (x,y)-(x,y+1) = 2*(y*W+x)+1
 const SEG = [[], [["L", "B"]], [["B", "R"]], [["L", "R"]], [["T", "R"]], null, [["T", "B"]], [["T", "L"]],
   [["T", "L"]], [["T", "B"]], null, [["T", "R"]], [["L", "R"]], [["B", "R"]], [["L", "B"]], []];
-function contours(F, W, H) {
+export function contours(F, W, H) {
   const e2s = new Map(); // Kante → [Segment, Segment]
   const segs = [];
   const id = (x, y, side) => side === "T" ? 2 * (y * W + x) : side === "B" ? 2 * ((y + 1) * W + x) : side === "L" ? 2 * (y * W + x) + 1 : 2 * (y * W + x + 1) + 1;
@@ -200,24 +200,28 @@ function smoothRun(P, sigma, closed) {
   return out;
 }
 
-function fitLoop(arr, o, ops, pts) {
+export function fitLoop(arr, o, ops, pts) {
   let P = resample(arr, 1);
   const n = P.length; if (n < 4) return 0;
   const at = i => P[((i % n) + n) % n];
   const k = Math.max(2, Math.min(o.k, Math.floor(n / 6)));
-  // Ecken: großer Richtungswechsel über k Punkte, lokales Maximum
+  // Richtungswechsel über k und über 2k Punkte
+  // Ecken auf leicht geglätteter Kontur suchen (Rauschen erzeugt sonst Scheinecken)
+  const PS = o.precise ? smoothRun(P, Math.max(0.6, o.smooth * 0.6), true) : P;
+  const as = i => PS[((i % n) + n) % n];
+  const turn = (i, kk) => { const a = norm(sub(as(i), as(i - kk))), b = norm(sub(as(i + kk), as(i))); return Math.acos(Math.max(-1, Math.min(1, dot(a, b)))); };
   const ang = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const a = norm(sub(at(i), at(i - k))), b = norm(sub(at(i + k), at(i)));
-    ang[i] = Math.acos(Math.max(-1, Math.min(1, dot(a, b))));
-  }
+  for (let i = 0; i < n; i++) ang[i] = turn(i, k);
   let corners = [];
   if (n >= 4 * k) {
     for (let i = 0; i < n; i++) {
       if (ang[i] < o.corner) continue;
       let isMax = true;
       for (let j = -k; j <= k && isMax; j++) { if (!j) continue; const q = ang[((i + j) % n + n) % n]; if (q > ang[i] || (q === ang[i] && j < 0)) isMax = false; }
-      if (isMax) corners.push(i);
+      if (!isMax) continue;
+      // Präzise: echte Ecke = Richtungswechsel auf kleinem Raum (beim Bogen wächst er mit dem Abstand)
+      if (o.precise && n >= 8 * k && ang[i] < 1.3 && turn(i, 2 * k) > 1.8 * ang[i]) continue;
+      corners.push(i);
     }
   }
   const err2 = o.tol * o.tol, out = [];
@@ -228,6 +232,7 @@ function fitLoop(arr, o, ops, pts) {
     const Q = []; for (let i = 0; i <= n; i++) Q.push(S[((s + i) % n + n) % n]);
     const t = norm(sub(Q[3], S[((s - 3) % n + n) % n]));
     fitCubic(Q, t, mul(t, -1), err2, out);
+    for (const b of out) b.line = false;
   } else {
     // Ecke schärfen: Schnittpunkt der Geraden davor und danach
     const cp = corners.map(i => {
@@ -235,15 +240,41 @@ function fitLoop(arr, o, ops, pts) {
       const X = intersect(lineFit(A), lineFit(B));
       return X && len(sub(X, at(i))) < 2.5 * k ? X : at(i);
     });
+    const segs = [];
     for (let c = 0; c < corners.length; c++) {
       const i0 = corners[c], i1 = c + 1 < corners.length ? corners[c + 1] : corners[0] + n;
       let Q = [cp[c]]; for (let i = i0 + 1; i < i1; i++) Q.push(at(i)); Q.push(cp[(c + 1) % corners.length]);
-      if (Q.length < 2) continue;
       Q = smoothRun(Q, o.smooth, false);
+      // Gerade? (alle Punkte nah an der Sehne)
+      if (o.precise) {
+        const a = Q[0], b = Q[Q.length - 1], ch = sub(b, a), L = len(ch) || 1, nx = -ch[1] / L, ny = ch[0] / L;
+        let md = 0; for (const q of Q) md = Math.max(md, Math.abs((q[0] - a[0]) * nx + (q[1] - a[1]) * ny));
+        if (L > 2 && md <= o.lineTol) { segs.push({ c, line: true }); continue; }
+      }
       const m = Math.min(Q.length - 1, k);
       const t1 = norm(sub(Q[m], Q[0])), t2 = norm(sub(Q[Q.length - 1 - m], Q[Q.length - 1]));
-      fitCubic(Q, t1, t2, err2, out);
+      const bs = []; fitCubic(Q, t1, t2, err2, bs);
+      segs.push({ c, line: false, bs });
     }
+    // Waagerechte/senkrechte Geraden exakt einrasten (Ecken gemeinsam verschieben)
+    if (o.precise) {
+      const nc = cp.length, moved = cp.map(p => [p[0], p[1]]);
+      for (const sg of segs) {
+        if (!sg.line) continue;
+        const a = cp[sg.c], b = cp[(sg.c + 1) % nc], dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy);
+        if (L < o.snapMin) continue;
+        if (Math.abs(dy) / L < o.snapTan) { const y = (a[1] + b[1]) / 2; moved[sg.c][1] = y; moved[(sg.c + 1) % nc][1] = y; }
+        else if (Math.abs(dx) / L < o.snapTan) { const x = (a[0] + b[0]) / 2; moved[sg.c][0] = x; moved[(sg.c + 1) % nc][0] = x; }
+      }
+      for (const sg of segs) {
+        const A = moved[sg.c], B = moved[(sg.c + 1) % nc];
+        if (sg.line) { out.push(Object.assign([A, A, B, B], { line: true })); continue; }
+        const da = sub(A, cp[sg.c]), db = sub(B, cp[(sg.c + 1) % nc]);
+        sg.bs[0][0] = addv(sg.bs[0][0], da); sg.bs[0][1] = addv(sg.bs[0][1], da);
+        const z = sg.bs[sg.bs.length - 1]; z[2] = addv(z[2], db); z[3] = addv(z[3], db);
+        for (const b of sg.bs) out.push(b);
+      }
+    } else for (const sg of segs) for (const b of sg.bs) out.push(b);
   }
   if (!out.length) return 0;
   ops.push(0); pts.push(out[0][0][0], out[0][0][1]);
@@ -252,7 +283,7 @@ function fitLoop(arr, o, ops, pts) {
     // fast gerade → Linie
     const ch = sub(b[3], b[0]), L = len(ch) || 1, nx = -ch[1] / L, ny = ch[0] / L;
     const d1 = Math.abs((b[1][0] - b[0][0]) * nx + (b[1][1] - b[0][1]) * ny), d2 = Math.abs((b[2][0] - b[0][0]) * nx + (b[2][1] - b[0][1]) * ny);
-    if (d1 < o.tol * 0.35 && d2 < o.tol * 0.35) { ops.push(1); pts.push(b[3][0], b[3][1]); }
+    if (b.line || (d1 < o.tol * 0.35 && d2 < o.tol * 0.35)) { if (L > 1e-6) { ops.push(1); pts.push(b[3][0], b[3][1]); } }
     else { ops.push(2); pts.push(b[1][0], b[1][1], b[2][0], b[2][1], b[3][0], b[3][1]); }
     nodes++;
   }
@@ -262,14 +293,20 @@ function fitLoop(arr, o, ops, pts) {
 
 /* ---------- Haupteinstieg ---------- */
 // mask: Uint8Array (1 = Fläche), opts: {speck, sigma, corner (Grad), tol (Pixel), k}
-export function traceMask(mask, W, H, opts) {
+export function traceMask(mask, W, H, opts, field) {
+  const before = field ? mask.slice() : null;
   cleanMask(mask, W, H, opts.speck);
   const pad = Math.ceil(opts.sigma * 3) + 2, PW = W + 2 * pad, PH = H + 2 * pad;
   const src = new Float32Array(PW * PH);
-  for (let y = 0; y < H; y++) { const r = y * W, o = (y + pad) * PW + pad; for (let x = 0; x < W; x++) src[o + x] = mask[r + x]; }
+  for (let y = 0; y < H; y++) {
+    const r = y * W, o = (y + pad) * PW + pad;
+    // Kantenfeld aus den Originalfarben (Subpixel-Lage); wo die Säuberung umgeschaltet hat, gilt die Maske
+    if (field) for (let x = 0; x < W; x++) src[o + x] = mask[r + x] !== before[r + x] ? mask[r + x] : field[r + x];
+    else for (let x = 0; x < W; x++) src[o + x] = mask[r + x];
+  }
   const F = opts.sigma > 0.05 ? gaussField(src, PW, PH, opts.sigma) : src;
   const loops = contours(F, PW, PH);
-  const ops = [], pts = [], o = { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.smoothPts ?? 2 };
+  const ops = [], pts = [], o = { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.smoothPts ?? 2, precise: !!opts.precise, lineTol: opts.lineTol || 0.6, snapTan: opts.snapTan || 0.02, snapMin: opts.snapMin || 8 };
   for (const L of loops) {
     // Fläche der Kontur (Krümel aus dem Weichzeichnen verwerfen)
     let a = 0; for (let i = 0, n = L.length / 2; i < n; i++) { const j = (i + 1) % n; a += L[2 * i] * L[2 * j + 1] - L[2 * j] * L[2 * i + 1]; }
