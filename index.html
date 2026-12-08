@@ -73,6 +73,13 @@ button,input,select,textarea{font:inherit;color:inherit}
 .fld label .opt{font-weight:400;color:var(--faint)}
 .house-err{font-size:11.5px;color:#c0392b;min-height:0}
 .house-err:empty{display:none}
+.font-row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 6px}
+.font-row .mini{padding:8px 12px}
+.mini.ghost{background:transparent;color:var(--accent)}
+.mini.ghost:hover{background:var(--accent-soft);filter:none}
+.mini[disabled]{opacity:.6;cursor:progress}
+.hchip .aa{font-family:Georgia,serif;font-weight:700;font-size:12px;color:var(--accent);margin-right:2px}
+.note .fchips{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
 .house-list{display:flex;flex-wrap:wrap;gap:6px}
 .house-list:empty{display:none}
 .hchip{display:inline-flex;align-items:center;gap:7px;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:3px 4px 3px 3px;font-family:var(--f-mono);font-size:11px;color:var(--fg);animation:rise .25s ease both}
@@ -375,6 +382,16 @@ html::-webkit-scrollbar-thumb:hover{background:#45c7cc}
           </div></div>
         <div class="fld full"><span class="lbl">Feine Schrift</span>
           <label class="chk"><input type="checkbox" id="fine-on"><span>Feine Schrift und Linien schärfen <em>(automatisch bei dünnen Strichen: gerade Strichenden, scharfe Ecken)</em></span></label></div>
+        <div class="fld full"><span class="lbl">Schrift erkennen</span>
+          <label class="chk"><input type="checkbox" id="font-on"><span>Schrift erkennen und durch echte Schrift ersetzen <em>(Buchstaben werden exakt wie Text gesetzt: über 250 Google-Schriften und freie Gegenstücke zu Arial, Times, Calibri &amp; Co.)</em></span></label>
+          <div class="font-row">
+            <button type="button" id="font-add" class="mini ghost">Eigene Schrift hinzufügen</button>
+            <button type="button" id="font-local" class="mini ghost" hidden>Schriften dieses Computers nutzen</button>
+            <input type="file" id="font-file" accept=".ttf,.otf,.woff,.woff2,.ttc,.otc" multiple hidden>
+          </div>
+          <div class="house-err" id="font-err" aria-live="polite"></div>
+          <div class="house-list" id="font-list"></div>
+          <p class="house-tip">Eigene Schriften: Schriftdatei (TTF, OTF, WOFF, WOFF2, TTC). Sie bleibt nur auf diesem Gerät.</p></div>
         <div class="fld full"><label for="house-in">Hausfarben <span class="opt">optional · aus dem Styleguide</span></label>
           <div class="house-row">
             <input id="house-in" type="text" autocomplete="off" spellcheck="false" placeholder="z. B. #C8102E oder 0/100/80/0">

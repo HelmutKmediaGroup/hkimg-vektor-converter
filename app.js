@@ -10,7 +10,7 @@ const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform 
 const MOBILE = IOS || /Android/i.test(navigator.userAgent) || matchMedia("(pointer:coarse)").matches;
 
 /* ---------- Einstellungen ---------- */
-const DEF = { motiv: "logo", preset: "hoch", colors: 24, threshold: 0, detail: 60, smooth: 50, bg: "auto", fmt: "eps", cmyk: false, house: [], houseOnly: false, method: "abut", fine: true };
+const DEF = { motiv: "logo", preset: "hoch", colors: 24, threshold: 0, detail: 60, smooth: 50, bg: "auto", fmt: "eps", cmyk: false, house: [], houseOnly: false, method: "abut", fine: true, fontOn: true };
 let S = Object.assign({}, DEF, { house: [] });
 try { const o = JSON.parse(localStorage.getItem("hkimg-vektor") || "{}"); for (const k in DEF) if (k in o && typeof o[k] === typeof DEF[k] && Array.isArray(o[k]) === Array.isArray(DEF[k])) S[k] = Array.isArray(o[k]) ? o[k].filter(t => typeof t === "string").slice(0, 40) : o[k]; } catch (e) { }
 if (!PRESETS[S.preset]) S.preset = "hoch";
@@ -35,6 +35,7 @@ function syncUI() {
   document.querySelector(`input[name=cs][value=${S.cmyk ? "cmyk" : "rgb"}]`).checked = true;
   document.querySelector(`input[name=meth][value=${S.method === "stack" ? "stack" : "abut"}]`).checked = true;
   $("fine-on").checked = !!S.fine;
+  $("font-on").checked = !!S.fontOn;
   selPreset.value = S.preset; $("f-bg").value = S.bg; $("f-fmt").value = S.fmt;
   const P = PRESETS[S.preset];
   const color = P.kind === "color" || P.kind === "gray";
@@ -130,7 +131,9 @@ function newWorker() {
   pending.clear();
   worker = new Worker("worker.js", { type: "module" });
   worker.onmessage = e => {
-    const m = e.data, p = pending.get(m.id); if (!p) return;
+    const m = e.data;
+    if (m.type === "fontReq") { fontBytes(m.key).then(buf => worker.postMessage({ type: "fontData", key: m.key, buf }, buf ? [buf] : [])).catch(() => worker.postMessage({ type: "fontData", key: m.key, buf: null })); return; }
+    const p = pending.get(m.id); if (!p) return;
     if (m.type === "progress") p.prog && p.prog(m);
     else if (m.type === "preview") p.prev && p.prev(m);
     else if (m.type === "aimask") p.mask && p.mask(m);
@@ -145,7 +148,7 @@ function call(msg, prog, prev, mask) {
 newWorker();
 
 function traceSettings() {
-  return { motiv: S.motiv, preset: S.preset, colors: S.colors, threshold: S.threshold, detail: S.detail, smooth: S.smooth, bg: S.bg, method: S.method, fine: S.fine ? "auto" : "off", limit: MOBILE ? 2400 : 3600 };
+  return { motiv: S.motiv, preset: S.preset, colors: S.colors, threshold: S.threshold, detail: S.detail, smooth: S.smooth, bg: S.bg, method: S.method, fine: S.fine ? "auto" : "off", fontReplace: !!S.fontOn, fontsExtra: fontsExtra(), limit: MOBILE ? 2400 : 3600 };
 }
 function restart(all = true) {
   GEN++; newWorker();
@@ -175,7 +178,7 @@ async function processFile(f, gen) {
   f.status = "run"; prog("Wird gelesen", 0.01);
   const t0 = performance.now();
   try {
-    const set = traceSettings();
+    const set = traceSettings(); if (f.fontForce) set.fontForce = f.fontForce;
     const res = await call({ type: "trace", blob: f.file, name: f.name, settings: set, aiMask: S.bg === "ai" ? f.aiMask || null : null },
       m => prog(m.text, m.p),
       m => { if (!f.orgURL) setOrig(f, m.blob, m.w, m.h); },
@@ -291,12 +294,13 @@ function showSel(changed) {
 
 function swatches(f) {
   const el = $("swatches"); const cm = S.cmyk && !FORMATS[S.fmt].rgbOnly;
-  el.innerHTML = f.model.layers.slice(0, 24).map(L => {
+  const LS = f.model.layers.filter(L => !L.font);
+  el.innerHTML = LS.slice(0, 24).map(L => {
     const hex = "#" + L.rgb.map(v => v.toString(16).padStart(2, "0")).join("").toUpperCase();
     const t = (L.house && L.house.name ? L.house.name + " · " : "") + (cm ? layerCmyk(L).join("/") : hex);
     const tip = hex + " · CMYK " + layerCmyk(L).join(" / ") + (L.house ? (L.cmyk ? " (Hausfarbe, fester Wert)" : " (Hausfarbe)") : "");
     return `<span class="chipc${L.house ? " house" : ""}" title="${tip}"><i style="background:${hex}"></i>${escH(t)}</span>`;
-  }).join("") + (f.model.layers.length > 24 ? `<span class="chipc">+${f.model.layers.length - 24}</span>` : "");
+  }).join("") + (LS.length > 24 ? `<span class="chipc">+${LS.length - 24}</span>` : "");
 }
 
 function pathURL(f) {
@@ -318,8 +322,11 @@ function notes() {
   if (S.motiv === "foto" && (PRESETS[S.preset].kind === "color") && S.colors > 32) n.push(["warn", "Fotos werden als Farbflächen nachgebaut. Viele Farben ergeben große Dateien und lange Rechenzeiten."]);
   if (SEL && SEL.status === "done" && SEL.model.stats.nodes > 150000) n.push(["warn", `Sehr viele Ankerpunkte (${fmtN(SEL.model.stats.nodes)}). Für Druck und Web besser weniger Farben oder weniger Detailtiefe.`]);
   if (SEL && SEL.status === "done" && S.motiv !== "foto" && SEL.model.stats.photoLike) n.push(["warn", 'Diese Vorlage wirkt wie ein Foto (Farbverläufe, Körnung). Mit Motiv „Foto“ werden kleine Farbdetails genauer übernommen. <button type="button" class="note-btn" id="to-foto">Auf „Foto“ umstellen</button>']);
+  if (SEL && SEL.status === "done") fontNotes(SEL, n);
   if (S.preset === "strich") n.push(["info", "Strichgrafik erzeugt gefüllte Konturen (keine Mittellinien). Linienstärken bleiben exakt erhalten."]);
   $("notes").innerHTML = n.map(([t, x]) => `<div class="note ${t}">${NI[t === "warn" ? "warn" : "info"]}<span>${x}</span></div>`).join("");
+  $("notes").querySelectorAll("button[data-font]").forEach(b => b.onclick = () => forceFont(SEL, b.dataset.font || null));
+  $("notes").querySelectorAll("button[data-fontadd]").forEach(b => b.onclick = () => $("font-file").click());
   const tf = $("to-foto"); if (tf) tf.onclick = () => { const r = document.querySelector("input[name=motiv][value=foto]"); r.checked = true; r.dispatchEvent(new Event("change")); };
 }
 
@@ -496,6 +503,11 @@ $("house-list").addEventListener("click", e => { const b = e.target.closest("but
 $("house-only").addEventListener("change", e => { S.houseOnly = e.target.checked; houseChanged(); });
 drawHouse();
 $("fine-on").addEventListener("change", e => { S.fine = e.target.checked; retrace(0); });
+$("font-on").addEventListener("change", e => { S.fontOn = e.target.checked; retrace(0); });
+$("font-add").addEventListener("click", () => $("font-file").click());
+$("font-file").addEventListener("change", e => { addFonts([...e.target.files]); e.target.value = ""; });
+$("font-list").addEventListener("click", e => { const b = e.target.closest("button[data-k]"); if (b) removeFont(b.dataset.k); });
+if ("queryLocalFonts" in window) { $("font-local").hidden = false; $("font-local").addEventListener("click", useLocalFonts); }
 document.querySelectorAll("input[name=meth]").forEach(r => r.addEventListener("change", () => { S.method = r.value; retrace(0); }));
 document.querySelectorAll("input[name=cs]").forEach(r => r.addEventListener("change", () => { S.cmyk = r.value === "cmyk"; reformat(); }));
 
@@ -541,3 +553,94 @@ window.addEventListener("paste", e => { const fs = [...(e.clipboardData?.files |
 
 syncUI(); showSel(); layout();
 window.__hkimg = { S, FILES, addFiles }; // für Tests
+
+/* ---------- Schriften: eigene Dateien und Schriften dieses Computers ---------- */
+let FDBP = null;
+const fdb = () => FDBP || (FDBP = new Promise((res, rej) => { const r = indexedDB.open("hkimg-fonts", 1); r.onupgradeneeded = () => { r.result.createObjectStore("files", { keyPath: "key" }); r.result.createObjectStore("local", { keyPath: "ps" }); }; r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }));
+const idb = async (store, mode, fn) => { const db = await fdb(); return new Promise((res, rej) => { const tx = db.transaction(store, mode), rq = fn(tx.objectStore(store)); tx.oncomplete = () => res(rq && rq.result); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); }); };
+let UFONTS = [], LFONTS = [];
+async function loadFonts() {
+  try {
+    UFONTS = (await idb("files", "readonly", s => s.getAll())).map(r => ({ key: r.key, name: r.name, styles: r.styles }));
+    LFONTS = await idb("local", "readonly", s => s.getAll());
+  } catch (e) { UFONTS = []; LFONTS = []; }
+  drawFonts();
+}
+function fontsExtra() {
+  const out = [];
+  for (const u of UFONTS) u.styles.forEach((s, i) => out.push({ key: `u:${u.key}:${i}`, name: s.name, family: s.family, weight: s.weight, italic: s.italic, src: "user", sub: s.sub, desc: s.desc, present: s.present }));
+  for (const l of LFONTS) for (const s of l.styles) out.push({ key: `l:${l.ps}`, name: s.name, family: s.family, weight: s.weight, italic: s.italic, src: "local", sub: s.sub, desc: s.desc, present: s.present });
+  return out;
+}
+async function fontBytes(key) {
+  if (key.startsWith("u:")) { const fk = key.slice(2, key.lastIndexOf(":")); const r = await idb("files", "readonly", s => s.get(fk)); return r ? r.buf.slice(0) : null; }
+  if (key.startsWith("l:") && "queryLocalFonts" in window) { const fs = await queryLocalFonts({ postscriptNames: [key.slice(2)] }); return fs.length ? await (await fs[0].blob()).arrayBuffer() : null; }
+  return null;
+}
+function drawFonts() {
+  const chips = UFONTS.map(u => `<span class="hchip" title="${escH(u.styles.map(s => s.name).join(", "))}"><span class="aa">Aa</span>${escH(u.styles.length === 1 ? u.styles[0].name : u.name + " · " + u.styles.length + " Schnitte")}<button type="button" data-k="${escH(u.key)}" aria-label="Entfernen">×</button></span>`);
+  if (LFONTS.length) chips.push(`<span class="hchip" title="Installierte Schriften dieses Computers"><span class="aa">Aa</span>${LFONTS.length} Schriften dieses Computers<button type="button" data-k="local" aria-label="Entfernen">×</button></span>`);
+  $("font-list").innerHTML = chips.join("");
+}
+async function addFonts(files) {
+  $("font-err").textContent = "";
+  const bad = [];
+  for (const file of files) {
+    if (!/\.(ttf|otf|woff2?|ttc|otc)$/i.test(file.name)) { bad.push(file.name + ": keine Schriftdatei"); continue; }
+    try {
+      const buf = await file.arrayBuffer();
+      const r = await call({ type: "describeFont", buf: buf.slice(0), name: file.name });
+      if (!r.styles || !r.styles.length) { bad.push(file.name + ": keine lateinischen Buchstaben gefunden"); continue; }
+      const key = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      await idb("files", "readwrite", s => s.put({ key, name: file.name.replace(/\.[^.]+$/, ""), buf, styles: r.styles }));
+    } catch (e) { bad.push(file.name + ": " + (e.message || "nicht lesbar")); }
+  }
+  $("font-err").textContent = bad.join(" · ");
+  await loadFonts(); fontsChanged();
+}
+async function removeFont(k) {
+  if (k === "local") { await idb("local", "readwrite", s => s.clear()); }
+  else await idb("files", "readwrite", s => s.delete(k));
+  await loadFonts(); fontsChanged();
+}
+function fontsChanged() { for (const f of FILES) f.fontForce = null; if (FILES.length && S.fontOn) retrace(0); }
+async function useLocalFonts() {
+  const btn = $("font-local"), label = btn.textContent;
+  try {
+    const all = await queryLocalFonts();
+    const known = new Set(LFONTS.map(l => l.ps)), todo = [], seen = new Set();
+    for (const fd of all) { if (known.has(fd.postscriptName) || seen.has(fd.postscriptName)) continue; seen.add(fd.postscriptName); todo.push(fd); }
+    btn.disabled = true; let done = 0;
+    for (const fd of todo) {
+      btn.textContent = `Schriften werden gelesen … ${++done} / ${todo.length}`;
+      try {
+        const buf = await (await fd.blob()).arrayBuffer();
+        const r = await call({ type: "describeFont", buf, name: fd.fullName });
+        let st = (r.styles || []).filter(s => !s.sub || !s.sub.ps || s.sub.ps === fd.postscriptName);
+        if (!st.length) continue;
+        st = st.filter(s => !s.sub || !s.sub.coords).slice(0, 1).concat(st.filter(s => s.sub && s.sub.coords).slice(0, 9));
+        st.forEach(s => { s.name = s.sub && s.sub.coords ? s.name : fd.fullName; s.sub = Object.assign({}, s.sub, { ps: fd.postscriptName }); });
+        await idb("local", "readwrite", s => s.put({ ps: fd.postscriptName, name: fd.fullName, styles: st }));
+      } catch (e) { }
+    }
+    await loadFonts(); fontsChanged();
+  } catch (e) {
+    $("font-err").textContent = e && e.name === "NotAllowedError" ? "Zugriff auf die Schriften wurde nicht erlaubt." : "Schriften dieses Computers konnten nicht gelesen werden.";
+  } finally { btn.disabled = false; btn.textContent = label; }
+}
+function fontNotes(f, n) {
+  const fi = f.model.stats.fonts; if (!fi || !S.fontOn) return;
+  if (fi.error && !(fi.lines || []).length) { n.push(["warn", "Schrifterkennung nicht möglich: " + escH(fi.error)]); return; }
+  for (const L of fi.lines || []) {
+    const alts = (L.alts || []).map(a => `<button type="button" class="note-btn" data-font="${escH(a.key)}">${escH(a.name)}</button>`).join("");
+    const reset = f.fontForce ? `<button type="button" class="note-btn" data-font="">Automatisch</button>` : "";
+    if (L.replaced) n.push(["info", `<b>Schrift erkannt: ${escH(L.name)}</b> (${L.score} % Übereinstimmung). ${L.replaced} von ${L.total} Zeichen sind als echte Schrift gesetzt („${escH(L.text)}“).${alts || reset ? `<span class="fchips">Andere Schrift: ${reset}${alts}</span>` : ""}`]);
+    else if (L.lettering) n.push(["info", `Schriftzug „${escH(L.text)}“ ist gezeichnet (Logo-Lettering, keine Satzschrift) und wurde nachgezeichnet. Am ähnlichsten: ${escH(L.name)}.<span class="fchips"><button type="button" class="note-btn" data-font="${escH(L.key)}">Trotzdem ${escH(L.name)} verwenden</button><button type="button" class="note-btn" data-fontadd="1">Eigene Schrift hinzufügen</button></span>`]);
+    else if (L.score >= 60) n.push(["warn", `Schrift nicht sicher erkannt. Am ähnlichsten: <b>${escH(L.name)}</b> (${L.score} %). Diese Zeile wurde nachgezeichnet.<span class="fchips"><button type="button" class="note-btn" data-font="${escH(L.key)}">${escH(L.name)} verwenden</button>${alts}<button type="button" class="note-btn" data-fontadd="1">Eigene Schrift hinzufügen</button></span>`]);
+  }
+}
+function forceFont(f, key) {
+  if (!f) return;
+  f.fontForce = key; f.status = "wait"; f.p = 0; f.text = "Wartet"; drawCard(f); listFoot(); runQueue();
+}
+loadFonts();

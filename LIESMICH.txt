@@ -41,6 +41,8 @@ Was die App macht
    4. Dateiformat im Klappmenü wählen (EPS, AI, SVG, PDF, EMF) und RGB oder CMYK.
       Farbflächen: „Angrenzend“ (Standard) oder „Gestapelt“ (siehe Punkt 5).
       „Feine Schrift und Linien schärfen“ ist standardmäßig an (siehe Punkt 5).
+      „Schrift erkennen und durch echte Schrift ersetzen“ ist standardmäßig an
+      (siehe Punkt 4b). Eigene Schriften über „Eigene Schrift hinzufügen“.
       Optional Hausfarben aus dem Styleguide eintragen (siehe Punkt 5).
    5. Einzeln herunterladen oder alle als ZIP
    Die Vorschau zeigt Original und Vektor nebeneinander (Regler ziehen),
@@ -53,6 +55,29 @@ Was die App macht
    ersten Einsatz einmalig vom eigenen Server geladen. Danach ist es im
    Gerät gespeichert und die Freistellung funktioniert offline.
    Wichtig: Die Ordner „ki“ und „vendor/ort“ unbedingt mit hochladen.
+
+4b. Schrift erkennen und ersetzen
+   Die App erkennt Text im Bild, bestimmt Schriftart und Schnitt und setzt die
+   Buchstaben als echte Schriftumrisse ein – gestochen scharf wie gesetzter
+   Text, mit exakten Bögen und Geraden.
+   - Bibliothek: 263 Schriftfamilien aus Google Fonts mit 1.257 Schnitten
+     (u. a. Montserrat, Roboto, Open Sans, Lato, Poppins, Inter, Oswald,
+     Raleway, Playfair Display, Source Sans, Nunito, Work Sans, Barlow).
+   - Freie, maßgleiche Gegenstücke zu Windows-Schriften: Arimo (Arial),
+     Tinos (Times New Roman), Cousine (Courier New), Carlito (Calibri),
+     Caladea (Cambria), Gelasio (Georgia), Comic Neue (Comic Sans).
+   - Eigene Schriften: „Eigene Schrift hinzufügen“ (TTF, OTF, WOFF, WOFF2, TTC,
+     auch variable Schriften). Die Datei bleibt nur auf diesem Gerät.
+   - Windows-/Mac-Schriften des Computers: „Schriften dieses Computers nutzen“
+     (Chrome und Edge am Computer, einmalige Freigabe im Browser).
+   - Sicherheit: Ersetzt wird nur bei eindeutiger Übereinstimmung (Umriss-
+     Abweichung im Mittel unter 0,6 Pixel). Gezeichnete Schriftzüge (Logo-
+     Lettering wie adidas) bleiben nachgezeichnet. Unter der Vorschau steht die
+     erkannte Schrift; Alternativen lassen sich per Klick wählen.
+   - Der Schriftindex (2,8 MB) und die benötigten Schriften werden beim ersten
+     Einsatz vom eigenen Server geladen, danach offline. Kein Google-Server,
+     keine Datenübertragung an Dritte (DSGVO).
+   - Funktioniert im Modus „Angrenzend“ (Standard).
 
 5. Technische Hinweise
    - Größe: 1 Pixel des Originals = 1 Punkt (72 ppi), wie in Illustrator.
@@ -103,7 +128,10 @@ Was die App macht
    Alle Bausteine stehen unter freizügigen Lizenzen (keine Copyleft-Pflicht).
    Die App darf intern genutzt, öffentlich angeboten und verkauft werden,
    ohne den Quelltext offenzulegen. Die Lizenzhinweise müssen erhalten bleiben.
-   - Nachzeichner, Farbreduktion, Export: eigene Entwicklung für HKIMG
+   - Nachzeichner, Farbreduktion, Schrifterkennung, Export: eigene Entwicklung für HKIMG
+   - fontkit (Schriften lesen): MIT, Devon Govett u. a.
+   - Schriftbibliothek (Ordner fonts): Google Fonts unter SIL OFL 1.1,
+     Apache-2.0 bzw. Ubuntu Font Licence; Lizenztexte in fonts/LIZENZEN
    - U²-Net (KI-Modell): Apache-2.0, Xuebin Qin u. a.
    - ONNX Runtime Web (KI-Laufzeit): MIT, Microsoft
    - UTIF (TIFF): MIT · JSZip (ZIP): MIT
@@ -112,9 +140,10 @@ Was die App macht
    - Schriften Montserrat, Inter, IBM Plex Mono: SIL Open Font License 1.1
 
 Dateien: index.html, app.js, worker.js, tracer.js, ki.js, decoders.js,
-export.js, presets.js, house.js, planar.js, cmyk-lut.js, fonts.css, manifest.webmanifest, sw.js,
+export.js, presets.js, house.js, planar.js, fontmatch.js, fonttext.js, fontlib.js,
+cmyk-lut.js, fonts.css, manifest.webmanifest, sw.js, fonts/ (Schriftbibliothek),
 LIESMICH.txt, icon-192.png, icon-512.png, icon-maskable-512.png,
 apple-touch-icon.png, favicon-64.png,
-vendor/ (utif.mjs, jpx.mjs, jxl.mjs, jxl_dec.wasm, jszip.min.js,
+vendor/ (fontkit.mjs, utif.mjs, jpx.mjs, jxl.mjs, jxl_dec.wasm, jszip.min.js,
 ort/ort.wasm.min.mjs, ort/ort-wasm-simd-threaded.mjs, ort/ort-wasm-simd-threaded.wasm),
 ki/u2net.onnx

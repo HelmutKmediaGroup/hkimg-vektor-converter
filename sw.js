@@ -1,14 +1,15 @@
-/* HKIMG Vektor-Converter – Offline-Cache. Version 2026-12-08c */
-const CACHE = "hkimg-vektor-20261208e";
+/* HKIMG Vektor-Converter – Offline-Cache. Version 2026-12-08f */
+const CACHE = "hkimg-vektor-20261208f";
 const KI_CACHE = "hkimg-vektor-ki";
-const FILES = ["index.html", "app.js", "worker.js", "tracer.js", "ki.js", "decoders.js", "export.js", "presets.js", "house.js", "planar.js", "cmyk-lut.js", "fonts.css", "manifest.webmanifest",
-  "vendor/utif.mjs", "vendor/jpx.mjs", "vendor/jxl.mjs", "vendor/jxl_dec.wasm", "vendor/jszip.min.js",
+const FONT_CACHE = "hkimg-vektor-fonts-1";
+const FILES = ["index.html", "app.js", "worker.js", "tracer.js", "ki.js", "decoders.js", "export.js", "presets.js", "house.js", "planar.js", "fontmatch.js", "fonttext.js", "fontlib.js", "cmyk-lut.js", "fonts.css", "manifest.webmanifest",
+  "vendor/utif.mjs", "vendor/fontkit.mjs", "vendor/jpx.mjs", "vendor/jxl.mjs", "vendor/jxl_dec.wasm", "vendor/jszip.min.js",
   "icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png", "favicon-64.png"];
 
 self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", e => {
   // nur eigene alte Versionen löschen (andere HKIMG-Apps auf derselben Domain bleiben unberührt)
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith("hkimg-vektor-") && k !== CACHE && k !== KI_CACHE && k !== "hkimg-vektor-share").map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith("hkimg-vektor-") && k !== CACHE && k !== KI_CACHE && k !== FONT_CACHE && k !== "hkimg-vektor-share").map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 self.addEventListener("fetch", e => {
@@ -36,6 +37,14 @@ self.addEventListener("fetch", e => {
     return;
   }
   if (url.origin !== location.origin) return;
+  // Schriftbibliothek: Index und einzelne Schriften beim ersten Gebrauch speichern, danach offline
+  if (url.pathname.includes("/fonts/index.") || url.pathname.includes("/fonts/lib/")) {
+    e.respondWith(caches.open(FONT_CACHE).then(async c => {
+      const hit = await c.match(r, { ignoreSearch: true }); if (hit) return hit;
+      const res = await fetch(r); if (res.ok) c.put(r, res.clone()); return res;
+    }));
+    return;
+  }
   // Seite und Manifest: erst Netz (für Updates), sonst Cache. Übrige Dateien: erst Cache.
   if (url.pathname.endsWith("/manifest.webmanifest")) {
     e.respondWith(fetch(r).then(res => { const cp = res.clone(); caches.open(CACHE).then(c => c.put(r, cp)); return res; }).catch(() => caches.match(r)));

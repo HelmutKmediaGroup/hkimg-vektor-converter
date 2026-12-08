@@ -1,0 +1,21 @@
+Schriftbibliothek des HKIMG Vektor-Converters
+=============================================
+
+Die Schriften in fonts/lib stammen aus Google Fonts (github.com/google/fonts).
+Sie stehen unter freien Lizenzen, die Weitergabe und Einbettung erlauben:
+SIL Open Font License 1.1 (OFL), Apache License 2.0 oder Ubuntu Font Licence 1.0.
+Die Lizenztexte je Schriftfamilie liegen in diesem Ordner (Dateiname = Familie).
+
+Die Dateien wurden auf den lateinischen Zeichensatz gekürzt, Überlappungen in
+den Umrissen entfernt und als WOFF2 gespeichert. Nach OFL sind das „Modified
+Versions“. Sie tragen weiter ihre ursprünglichen Namen, weil sie ausschließlich
+intern zur Schrifterkennung dienen und nicht als installierbare Schriften
+weitergegeben werden.
+
+Freie Gegenstücke zu Microsoft-Schriften (maßgleich):
+  Arimo  -> Arial          Tinos   -> Times New Roman    Cousine -> Courier New
+  Carlito -> Calibri       Caladea -> Cambria           Gelasio -> Georgia
+  Comic Neue -> Comic Sans
+Die Originale von Microsoft dürfen nicht mitgeliefert werden. In Chrome und Edge
+kann die App aber die auf dem Computer installierten Schriften direkt nutzen
+(„Schriften dieses Computers nutzen“).

@@ -53,7 +53,7 @@ function svgPath(L) {
 export function toSVG(model, title) {
   const { w, h } = model;
   let s = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">\n<title>${esc(title)}</title>\n`;
-  for (const L of model.layers) s += `<path fill="${hex(L.rgb)}" fill-rule="evenodd" d="${svgPath(L)}"/>\n`;
+  for (const L of model.layers) s += `<path fill="${hex(L.rgb)}" fill-rule="${L.rule === "nonzero" ? "nonzero" : "evenodd"}" d="${svgPath(L)}"/>\n`;
   return new Blob([s + "</svg>\n"], { type: "image/svg+xml" });
 }
 const esc = t => String(t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -102,7 +102,7 @@ export async function toPDF(model, title, cmyk, forAI) {
   const { w, h } = model, enc = new TextEncoder();
   let content = "q\n";
   model.layers.forEach((L, i) => {
-    content += `% Farbe ${i + 1}\n${colorOp(L, cmyk, true)}\n` + psPath(L, h, ["m", "l", "c", "h"], 250) + "f*\n";
+    content += `% Farbe ${i + 1}\n${colorOp(L, cmyk, true)}\n` + psPath(L, h, ["m", "l", "c", "h"], 250) + (L.rule === "nonzero" ? "f\n" : "f*\n");
   });
   content += "Q\n";
   const raw = enc.encode(content);
@@ -148,11 +148,11 @@ export async function toEPS(model, title, cmyk) {
     (cmyk ? "%%DocumentProcessColors: Cyan Magenta Yellow Black\n" : "") +
     "%%EndComments\n%%BeginProlog\n" +
     "/HKIMGdict 12 dict def HKIMGdict begin\n/m {moveto} bind def /l {lineto} bind def /c {curveto} bind def /h {closepath} bind def\n" +
-    "/f {eofill} bind def /rg {setrgbcolor} bind def /k {setcmykcolor} bind def\nend\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%%Page: 1 1\n" +
+    "/f {eofill} bind def /fn {fill} bind def /rg {setrgbcolor} bind def /k {setcmykcolor} bind def\nend\n%%EndProlog\n%%BeginSetup\n%%EndSetup\n%%Page: 1 1\n" +
     "save HKIMGdict begin\n";
   const parts = [s];
   model.layers.forEach((L, i) => {
-    parts.push(`%Farbe ${i + 1}\n${colorOp(L, cmyk, false)}\nnewpath\n` + psPath(L, h, ["m", "l", "c", "h"], 200) + "f\n");
+    parts.push(`%Farbe ${i + 1}\n${colorOp(L, cmyk, false)}\nnewpath\n` + psPath(L, h, ["m", "l", "c", "h"], 200) + (L.rule === "nonzero" ? "fn\n" : "f\n"));
   });
   parts.push("end restore\nshowpage\n%%Trailer\n%%EOF\n");
   const ps = new Uint8Array(await new Blob(parts).arrayBuffer());
@@ -181,7 +181,7 @@ function rasterize(model, maxSide) {
       if (o === 0) { p.moveTo(pts[k], pts[k + 1]); k += 2; } else if (o === 1) { p.lineTo(pts[k], pts[k + 1]); k += 2; }
       else if (o === 2) { p.bezierCurveTo(pts[k], pts[k + 1], pts[k + 2], pts[k + 3], pts[k + 4], pts[k + 5]); k += 6; } else p.closePath();
     }
-    g.fillStyle = "rgb(" + L.rgb.join(",") + ")"; g.fill(p, "evenodd");
+    g.fillStyle = "rgb(" + L.rgb.join(",") + ")"; g.fill(p, L.rule === "nonzero" ? "nonzero" : "evenodd");
   }
   return { W, H, data: g.getImageData(0, 0, W, H).data };
 }
@@ -255,6 +255,7 @@ export function toEMF(model, title) {
     const col = L.rgb[0] | (L.rgb[1] << 8) | (L.rgb[2] << 16);
     rec(39, [1, 0, col, 0]);                              // CREATEBRUSHINDIRECT ih=1, BS_SOLID
     rec(37, [1]);                                         // SELECTOBJECT
+    rec(19, [L.rule === "nonzero" ? 2 : 1]);              // SETPOLYFILLMODE: WINDING für Schrift, sonst ALTERNATE
     rec(59, []);                                          // BEGINPATH
     const { ops, pts } = L; let k = 0, bz = [];
     const flush = () => { if (bz.length) { rec(5, [...BB, bz.length / 2, ...bz]); bz = []; } };

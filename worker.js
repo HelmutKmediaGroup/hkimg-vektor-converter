@@ -3,6 +3,9 @@
    Farben reduzieren → Störpixel entfernen → je Farbebene mit dem eigenen Nachzeichner (tracer.js) in Bézierkurven umsetzen. */
 import { traceMask, gaussField } from "./tracer.js";
 import { dissolveSlivers, planarTrace } from "./planar.js";
+import { findText, matchText, glyphPath } from "./fonttext.js";
+import { getLib, getFont, fontData, describeFont } from "./fontlib.js";
+import { CHARS } from "./fontmatch.js";
 import { aiMask } from "./ki.js";
 import { decodeImage } from "./decoders.js";
 import { PRESETS } from "./presets.js";
@@ -13,7 +16,9 @@ onmessage = async (e) => {
   const m = e.data;
   const id = m.id;
   const prog = (t, p) => postMessage({ id, type: "progress", text: t, p });
+  if (m.type === "fontData") { fontData(m.key, m.buf); return; }
   try {
+    if (m.type === "describeFont") { postMessage({ id, type: "described", styles: describeFont(m.buf, m.name) }); return; }
     if (m.type === "decode") {
       // Nur lesen (für KI-Freistellung im Hauptthread)
       prog("Datei wird gelesen", 0.05);
@@ -569,6 +574,7 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
       let all = [...Array(k).keys()];
       const kept = sliverColors(labels, W, H, k, maxWidth, C, transLab);
       if (kept) {
+        inkParts(labels, W, H);
         regrow(labels, W, H, R, G, B, C, gray, transLab, kept);
         const C2 = new Float32Array(kept.length * 3), pal2 = [], remap = new Uint8Array(256).fill(255);
         kept.forEach((c, j) => { remap[c] = j; C2.set(C.subarray(c * 3, c * 3 + 3), j * 3); pal2.push(palette[c]); });
@@ -637,6 +643,10 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
     }
   }
 
+  // Feine Striche zurückholen, die das Glätten aufgehellt hat (z. B. 1-Pixel-Querbalken): von jeder Fläche aus
+  // in Nachbarpixel weiterfüllen, deren Originalfarbe deutlich näher an dieser Fläche liegt. Isoliertes Rauschen bleibt außen vor.
+  if (precise && palette.length > 1) reclaimThin(labels, W, H, R0, G0, B0, A0, palette);
+
   // Ebenen: größte Fläche unten. Jede Ebene enthält alle darüberliegenden Farben
   // → keine Blitzer zwischen Flächen, Löcher bleiben echte Aussparungen.
   const k = palette.length, area = new Float64Array(k);
@@ -669,11 +679,11 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
     k: Math.max(3, Math.round(2 * Math.sqrt(f)))
   };
   const layers = [];
-  let subpaths = 0, nodes = 0;
+  let subpaths = 0, nodes = 0, fontInfo = null;
   const fx = blk ? f / blk.b : f, ox = blk ? blk.px : 0, oy = blk ? blk.py : 0;
   // Methode „Angrenzend“: jede Farbe bekommt alle darüberliegenden Farben ausgestanzt (keine Farbe darunter).
   // Vorher dünne Mischsäume der Kantenglättung auflösen – gestapelt lagen sie unsichtbar unter der oberen Farbe.
-  const abut = (S.method || "abut") === "abut" && (P.kind === "color" || P.kind === "gray") && order.length > 1;
+  const abut = (S.method || "abut") === "abut" && (P.kind === "color" || P.kind === "gray" || P.kind === "bw") && order.length >= 1;
   if (abut && motiv !== "foto") {
     const palR = order.map(c => palette[c]);
     for (let p = 0; p < 2; p++) if (!dissolveSlivers(rankMap, W, H, 0.6 * f + 1.2, palR, j => [R0[j], G0[j], B0[j]], bgInfo || null)) break;
@@ -708,14 +718,24 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
     };
     // Nach der Zuordnung aus den Feldern noch einmal Säume und Krümel auflösen
     if (motiv !== "foto") for (let p = 0; p < 2; p++) if (!dissolveSlivers(NL, W, H, 0.6 * f + 1.2, palR, j => [R0[j], G0[j], B0[j]], bgInfo || null)) break;
+    // Schrift erkennen: erkannte Zeichen aus der Fläche nehmen und später als echte Schriftumrisse einsetzen
+    const glyphLayers = new Map(), holes = new Map();
+    if (S.fontReplace !== false && motiv !== "foto") {
+      prog("Schrift wird erkannt", 0.4);
+      try { fontInfo = await replaceText(NL, W, H, FS, pad, palR, S, glyphLayers, holes, f); } catch (e) { fontInfo = { error: String(e && e.message || e) }; }
+    }
+    prog("Flächen werden nachgezeichnet", 0.55);
     const res = planarTrace(NL, W, H, order.length, topts, null, rad, null, fieldFor);
-    res.forEach((t, r) => {
+    for (const [r, h] of holes) if (res[r]) { for (const o of h.ops) res[r].ops.push(o); for (const p of h.pts) res[r].pts.push(p); }
+    const toLayer = (t, rgb, extra) => {
       if (!t.ops.length) return;
       const pts = new Float32Array(t.pts.length);
       for (let i = 0; i < t.pts.length; i += 2) { pts[i] = t.pts[i] / fx + ox; pts[i + 1] = t.pts[i + 1] / fx + oy; }
       for (const o of t.ops) { if (o === 0) subpaths++; else if (o !== 3) nodes++; }
-      layers.push({ rgb: palR[r], ops: Uint8Array.from(t.ops), pts });
-    });
+      layers.push(Object.assign({ rgb, ops: Uint8Array.from(t.ops), pts }, extra || {}));
+    };
+    res.forEach((t, r) => toLayer(t, palR[r]));
+    for (const [r, g] of glyphLayers) toLayer(g, palR[r], { rule: "nonzero", font: g.font });
     order.length = 0;   // gestapelte Schleife überspringen
   }
   for (let r = 0; r < order.length; r++) {
@@ -740,7 +760,7 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
     layers.push({ rgb: palette[order[r]], ops: Uint8Array.from(t.ops), pts });
   }
   prog("Fertig", 1);
-  return { w: src0.w, h: src0.h, work: [W, H], layers, stats: { pixelBlock: blk ? blk.b : 0, photoLike: (refinePalette.noise || 0) > 2 && layers.length >= 10, noise: +(refinePalette.noise || 0).toFixed(2), colors: layers.length, subpaths, nodes, bg: bgInfo } };
+  return { w: src0.w, h: src0.h, work: [W, H], layers, stats: { pixelBlock: blk ? blk.b : 0, photoLike: (refinePalette.noise || 0) > 2 && layers.length >= 10, noise: +(refinePalette.noise || 0).toFixed(2), colors: layers.filter(L => !L.font).length, subpaths, nodes, bg: bgInfo, fonts: fontInfo } };
 }
 
 // Flächenfarbe je Farbe: Median der Originalpixel, deren 5×5-Umgebung dieselbe Farbe hat
@@ -907,7 +927,7 @@ function sliverParts(lab, W, H, maxWidth, maxArea, C, transLab, R, G, B) {
   let any = 0;
   for (let s0 = 0; s0 < N; s0++) {
     const v = lab[s0]; if (v >= 254 || seen[s0]) continue;
-    let sp = 0, n = 0, area = 0, edge = 0, nb1 = -1, nb2 = -1;
+    let sp = 0, n = 0, area = 0, edge = 0, nb1 = -1, nb2 = -1, c1 = 0, c2 = 0;
     st[sp++] = s0; seen[s0] = 1; part.length = 0;
     while (sp) {
       const i = st[--sp], x = i % W; part.push(i); area++;
@@ -918,6 +938,7 @@ function sliverParts(lab, W, H, maxWidth, maxArea, C, transLab, R, G, B) {
         isEdge = true;
         const w2 = u === 254 ? 255 : u;
         if (nb1 < 0) nb1 = w2; else if (w2 !== nb1 && nb2 < 0) nb2 = w2;
+        if (w2 === nb1) c1++; else if (w2 === nb2) c2++;
       };
       if (x > 0) look(i - 1); else { isEdge = true; }
       if (x < W - 1) look(i + 1); else { isEdge = true; }
@@ -935,7 +956,11 @@ function sliverParts(lab, W, H, maxWidth, maxArea, C, transLab, R, G, B) {
       const p = new Float32Array(3); oklab(Math.round(sr / part.length), Math.round(sg / part.length), Math.round(sb / part.length), p, 0);
       // Saum zwischen zwei Flächen: nur wenn die eigene Farbe eine Mischung der beiden ist
       let blend = false; for (const a of A) for (const b of B2) if (!blend && isBlend(p, a, b, 0.07)) blend = true;
-      if (blend) { for (const i of part) lab[i] = 253; any++; }
+      // Saum liegt der Länge nach zwischen beiden Flächen. Berührt er eine Farbe nur an den Enden, ist es ein
+      // feiner Strich mit Teildeckung (z. B. 1-Pixel-Linie in Grau): der gehört zur Strichfarbe, nicht zur Umgebung.
+      const lo = Math.min(c1, c2), hi = Math.max(c1, c2);
+      if (blend && lo < 0.2 * hi) { const ink = c1 < c2 ? nb1 : nb2; if (ink !== 255) { for (const i of part) lab[i] = ink; any++; } }
+      else if (blend) { for (const i of part) lab[i] = 253; any++; }
     }
   }
   for (let i = 0; i < N; i++) if (lab[i] === 253) lab[i] = 254;
@@ -1021,4 +1046,134 @@ function modeFilter(lab, W, H, k, passes) {
     const t = src; src = dst; dst = t;
   }
   if (src !== lab) lab.set(src);
+}
+
+/* Schrift erkennen und ersetzen (nur Modus „Angrenzend“). NL wird verändert: ersetzte Zeichen gehören danach zur Umgebungsfarbe. */
+async function replaceText(NL, W, H, FS, pad, palR, S, glyphLayers, holes, f) {
+  const t0 = performance.now();
+  // Für die Suche auch schwache Kantenpixel (≥ 25 % Deckung) mitnehmen: feine Haarstriche halten Buchstaben zusammen
+  const nLab = palR.length, NLd = NL.slice();
+  if (nLab <= 12) {
+    for (let h = 0; h < nLab; h++) {
+      const g = FS[h]; if (!g) continue;
+      for (let yy = 0; yy < g.PH; yy++) { const y = yy - pad + g.y0; if (y < 0 || y >= H) continue;
+        for (let xx = 0; xx < g.PW; xx++) { const x = xx - pad + g.x0; if (x < 0 || x >= W) continue;
+          const j = y * W + x; if (NL[j] === OUT_LAB && g.Q[yy * g.PW + xx] >= 64) NLd[j] = h; } }
+    }
+  }
+  const found = findText(NLd, W, H, NL);
+  const tFind = performance.now() - t0;
+  if (!found.lines.length) return { lines: [], tFind };
+  const lib = await getLib(S.fontsExtra || []);
+  const tLib = performance.now() - t0 - tFind;
+  if (!lib.styles.length) return { lines: [], error: "Schriftbibliothek nicht verfügbar" };
+  const fieldF = lab => { const g = FS[lab]; if (!g) return null; return (x, y) => { const xx = x - g.x0 + pad, yy = y - g.y0 + pad; return xx < 0 || yy < 0 || xx >= g.PW || yy >= g.PH ? 0 : g.Q[yy * g.PW + xx] / 255; }; };
+  const results = await matchText(found, W, H, fieldF, lib, getFont, { force: S.fontForce || null, dbg: S.fontDbg || null, NL });
+  const info = { lines: [], T: Object.assign(results.T, { find: tFind, lib: tLib }) };
+  const N = W * H;
+  for (const { line, best, alts } of results) {
+    // sicher: hohe Übereinstimmung, oder deutlich besser als jede andere Schriftfamilie (kleine, dünne Schrift)
+    // Randabweichung in Original-Pixeln: echte Schrift ≤ 0,3 px, ähnliche Schrift oder gezeichnetes Lettering deutlich mehr
+    const devs = best.det.filter(d => d.dev > 0).map(d => d.dev / f).sort((a, b) => a - b), devMed = devs.length ? devs[devs.length >> 1] : 9;
+    const ok = S.fontMin != null ? best.score >= S.fontMin : S.fontForce ? best.score >= 0.7 : (devMed <= 0.6 && (best.score >= 0.86 || (best.score >= 0.78 && best.margin >= 0.08)));
+    const gThr = Math.max(0.65, Math.min(0.8, best.score - 0.15));
+    const nChars = best.det.reduce((a, d) => a + (d.merged ? 0 : d.parts ? d.parts.length : 1), 0);
+    const entry = { name: best.style.name, key: best.style.key, src: best.style.src, score: Math.round(best.score * 100), margin: Math.round(best.margin * 100), alts, v: best.det.map(d => Math.round(d.v * 100)), dev: +devMed.toFixed(3), lettering: devMed > 1.2, sc: +best.s.toFixed(4), text: "", replaced: 0, total: nChars };
+    info.lines.push(entry);
+    if (!ok) { entry.text = best.det.map((d, gi) => d.merged ? "" : (gi > 0 && isSpace(line, gi) ? " " : "") + (d.ci >= 0 ? String.fromCodePoint(CHARS[d.ci]) : "?")).join(""); continue; }
+    const spaces = fontSpaces(best, line);
+    const lab = line.lab;
+    if (!glyphLayers.has(lab)) glyphLayers.set(lab, { ops: [], pts: [], font: best.style.name });
+    const GL = glyphLayers.get(lab);
+    best.det.forEach((d, gi) => {
+      if (d.merged) return;
+      const g = line.groups[gi];
+      // Wortabstand: deutliche Lücke zum vorigen Zeichen
+      if (gi > 0 && entry.text && spaces[gi]) entry.text += " ";
+      if (!(d.v >= (d.wasMerged ? Math.min(gThr, 0.72) : gThr)) || (!S.fontForce && d.dev / f > 1.2)) { (entry.skip ||= []).push([gi, 'wert', d.v]); entry.text += d.ci >= 0 ? String.fromCodePoint(CHARS[d.ci]) : "?"; return; }
+      // Pixel des Zeichens und Umgebungsfarbe
+      const set = new Set(g.comps), px = [], cnt = new Map();
+      for (let y = Math.max(0, g.y0 - 1); y < Math.min(H, g.y1 + 1); y++) for (let x = Math.max(0, g.x0 - 1); x < Math.min(W, g.x1 + 1); x++) {
+        const j = y * W + x; if (!set.has(found.cid[j])) continue; px.push(j);
+        for (const k of [x > 0 ? j - 1 : -1, x < W - 1 ? j + 1 : -1, y > 0 ? j - W : -1, y < H - 1 ? j + W : -1]) { if (k < 0 || set.has(found.cid[k])) continue; const v = NL[k]; if (v !== lab) cnt.set(v, (cnt.get(v) || 0) + 1); }
+      }
+      let surr = OUT_LAB, sc = 0, tot = 0; for (const [v, c] of cnt) { tot += c; if (c > sc) { sc = c; surr = v; } }
+      if (tot && sc < 0.9 * tot && !(surr === OUT_LAB && sc >= 0.5 * tot)) { (entry.skip ||= []).push([gi, 'umgebung', [...cnt.entries()]]); entry.text += String.fromCodePoint(CHARS[d.ci]); return; }   // mehrfarbige Umgebung: nicht ersetzen
+      for (const j of px) if (NL[j] === lab) NL[j] = surr;
+      const o0 = GL.ops.length, p0 = GL.pts.length;
+      const parts = d.parts || [{ ci: d.ci, tx: d.tx, ty: d.ty }];
+      for (const q of parts) glyphPath(best.font, CHARS[q.ci], best.s, q.tx, q.ty, GL.ops, GL.pts);
+      if (surr !== OUT_LAB) { if (!holes.has(surr)) holes.set(surr, { ops: [], pts: [] }); const h = holes.get(surr); for (let i = o0; i < GL.ops.length; i++) h.ops.push(GL.ops[i]); for (let i = p0; i < GL.pts.length; i++) h.pts.push(GL.pts[i]); }
+      entry.text += parts.map(q => String.fromCodePoint(CHARS[q.ci])).join(""); entry.replaced += parts.length;
+    });
+  }
+  return info;
+}
+const OUT_LAB = 255;
+
+/* Entfernte Mischfarbe je zusammenhängender Fläche entscheiden: berührt sie eine Farbe nur an den Enden
+   (feiner Strich mit Teildeckung, z. B. 1-Pixel-Querbalken im „e“), gehört sie zu dieser Strichfarbe. */
+function inkParts(lab, W, H) {
+  const N = W * H, seen = new Uint8Array(N), st = new Int32Array(N), part = [];
+  for (let s0 = 0; s0 < N; s0++) {
+    if (lab[s0] !== 254 || seen[s0]) continue;
+    let sp = 0; part.length = 0; st[sp++] = s0; seen[s0] = 1;
+    const cnt = new Map();
+    while (sp) {
+      const i = st[--sp], x = i % W; part.push(i);
+      for (const q of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i >= W ? i - W : -1, i < N - W ? i + W : -1]) {
+        if (q < 0) continue; const u = lab[q];
+        if (u === 254) { if (!seen[q]) { seen[q] = 1; st[sp++] = q; } }
+        else cnt.set(u, (cnt.get(u) || 0) + 1);
+      }
+    }
+    if (cnt.size < 2) continue;
+    const e = [...cnt.entries()].sort((a, b) => b[1] - a[1]);
+    const [hiL, hi] = e[0], [loL, lo] = e[1];
+    if (lo < 0.2 * hi && loL < 254 && hiL !== loL && part.length > 3) for (const i of part) lab[i] = loL;
+  }
+}
+
+function reclaimThin(lab, W, H, R0, G0, B0, A0, pal) {
+  const N = W * H, d2 = (i, c) => { const p = pal[c]; return (R0[i] - p[0]) ** 2 + (G0[i] - p[1]) ** 2 + (B0[i] - p[2]) ** 2; };
+  let cur = [];
+  const want = (i, q) => { const u = lab[i]; if (u === q || u === 255 || A0[i] < 128) return false; const pu = pal[u], pq = pal[q]; if ((pu[0] - pq[0]) ** 2 + (pu[1] - pq[1]) ** 2 + (pu[2] - pq[2]) ** 2 < 1600) return false; return d2(i, q) < 0.6 * d2(i, u); };
+  for (let i = 0; i < N; i++) { const x = i % W, q = lab[i]; if (q === 255) continue;
+    for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i >= W ? i - W : -1, i < N - W ? i + W : -1]) if (j >= 0 && want(j, q)) cur.push(j, q); }
+  let guard = 0, changed = 0;
+  while (cur.length && guard++ < 4 * Math.max(W, H)) {
+    const next = [];
+    for (let k = 0; k < cur.length; k += 2) {
+      const i = cur[k], q = cur[k + 1]; if (!want(i, q)) continue;
+      lab[i] = q; changed++;
+      const x = i % W;
+      for (const j of [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i >= W ? i - W : -1, i < N - W ? i + W : -1]) if (j >= 0 && want(j, q)) next.push(j, q);
+    }
+    cur = next;
+  }
+  return changed;
+}
+
+// Wortabstand: Lücke deutlich größer als der übliche Buchstabenabstand der Zeile
+function isSpace(line, gi) {
+  if (!line.gapMed) { const gs = []; for (let i = 1; i < line.groups.length; i++) gs.push(Math.max(0, line.groups[i].x0 - line.groups[i - 1].x1)); gs.sort((a, b) => a - b); line.gapMed = gs.length ? gs[gs.length >> 1] : 0; }
+  const gap = line.groups[gi].x0 - line.groups[gi - 1].x1;
+  return gap > Math.max(2.2 * line.gapMed, 0.18 * line.cap) + 0.12 * line.cap;
+}
+
+// Leerzeichen aus den Schriftmetriken: beobachtete Lücke minus vorgesehene Lücke (bereinigt um Sperrung) > halber Wortabstand
+function fontSpaces(best, line) {
+  const F = best.font, s = best.s, G = line.groups, det = best.det, out = new Array(G.length).fill(false);
+  const gl = i => { const d = det[i]; if (!d || d.merged || d.ci < 0) return null; const q = d.parts ? d.parts[d.parts.length - 1] : d; return F.glyphForCodePoint(CHARS[q.ci]); };
+  const glF = i => { const d = det[i]; if (!d || d.merged || d.ci < 0) return null; return F.glyphForCodePoint(CHARS[(d.parts ? d.parts[0] : d).ci]); };
+  const ex = [];
+  for (let i = 1; i < G.length; i++) {
+    const a = gl(i - 1), b = glF(i); if (!a || !b) { ex.push(null); continue; }
+    const pred = (a.advanceWidth - a.bbox.maxX + b.bbox.minX) * s;
+    ex.push(G[i].x0 - G[i - 1].x1 - pred);
+  }
+  const v = ex.filter(x => x != null).sort((a, b) => a - b), track = v.length ? v[v.length >> 1] : 0;
+  const sp = F.glyphForCodePoint(32), spW = (sp && sp.advanceWidth ? sp.advanceWidth : F.unitsPerEm * 0.25) * s;
+  ex.forEach((e, k) => { if (e != null && e - track > 0.5 * spW) out[k + 1] = true; });
+  return out;
 }
