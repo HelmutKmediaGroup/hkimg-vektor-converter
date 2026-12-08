@@ -8,7 +8,7 @@
    3. Jedes Kantenstück subpixelgenau legen (Mischanteil aus den Originalfarben) und als Kurven anpassen
    4. Je Farbe die Kantenstücke zu geschlossenen Umrissen verketten
    Koordinaten: Pixelkanten-Raum der Arbeitsauflösung (Pixel x liegt zwischen x und x+1). */
-import { fitLoopBez, fitOpenBez, emitBez, fitOptions } from "./tracer.js";
+import { fitLoopBez, fitOpenBez, emitBez, fitOptions, strokeWidthMap, thinOpts, pctl } from "./tracer.js";
 
 const OUT = 255;
 
@@ -73,6 +73,8 @@ export function dissolveSlivers(L, W, H, maxThick, pal, rgbAt, outRgb) {
     // liegt die mittlere Originalfarbe näher an einer Mischung zweier Nachbarn als an der eigenen Farbe?
     const own = d2(m, pc(v));
     const ends = [...nb].filter(u => u !== OUT || outRgb).map(pc);
+    // Transparente Seite ohne bekannte Farbe: Kantenglättung lief meist gegen Weiß oder Schwarz
+    if (!outRgb && nb.has(OUT)) ends.push([255, 255, 255], [0, 0, 0]);
     let blend = Infinity;
     for (let a = 0; a < ends.length; a++) for (let b = a; b < ends.length; b++) {
       const A = ends[a], B = ends[b], D = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], dd = D[0] ** 2 + D[1] ** 2 + D[2] ** 2;
@@ -235,8 +237,19 @@ export function planarTrace(labels, W, H, nColors, opts, frac, search, sliver, f
   }
 
   // Ketten in Kurven umwandeln (eine Anpassung je Kante, von beiden Flächen genutzt)
+  const SW = opts.precise && opts.thinR ? strokeWidthMap(L, W, H, opts.thinR) : null;
   chains.forEach((ch, k) => {
-    const o = fitOptions(opts, Math.min(thick(ch.A), thick(ch.B)));
+    let o = fitOptions(opts, Math.min(thick(ch.A), thick(ch.B)));
+    if (SW) {
+      const ws = [];
+      for (let i = 0; i < ch.cr.length; i += 2) {
+        const [ax, ay, bx, by] = sidePix(ch.cr[i], ch.cr[i + 1]);
+        const wa = ax >= 0 && ay >= 0 && ax < W && ay < H && L[ay * W + ax] !== OUT ? SW[ay * W + ax] : 1e9;
+        const wb = bx >= 0 && by >= 0 && bx < W && by < H && L[by * W + bx] !== OUT ? SW[by * W + bx] : 1e9;
+        ws.push(Math.min(wa, wb));
+      }
+      o = thinOpts(o, pctl(ws, 0.3));
+    }
     const pts = [];
     const c0 = ch.cr[0];
     if (!ch.closed) pts.push(c0 % CW, (c0 - c0 % CW) / CW);

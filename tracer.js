@@ -290,9 +290,117 @@ function fitEllipse(P, maxDevFrac, maxDevAbs) {
   return unit.map(bz => bz.map(([u, w]) => [cx + ra * u * ct - rb * w * st, cy + ra * u * st + rb * w * ct]));
 }
 
+/* Strichenden feiner Schrift begradigen: Umkehr um ~180° auf Strichbreite w = abgerundetes Ende eines geraden Strichs.
+   Schenkel als Geraden verlängern, Abschluss als gerade Kante (waagerecht/senkrecht, wenn nahe dran, sonst quer zum Strich). */
+function squareCaps(P, w, closed = true) {
+  const n = P.length, h = Math.max(2, Math.round(0.8 * w)), s = Math.max(3, Math.round(0.9 * w)), g = h + 2;
+  if (n < 2 * (g + s) + 4) return P;
+  const at = i => P[((i % n) + n) % n];
+  const okI = i => closed || (i - g - s >= 0 && i + g + s <= n - 1);
+  const score = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!okI(i)) { score[i] = 1; continue; }
+    const a = norm(sub(at(i - h), at(i - h - s))), b = norm(sub(at(i + h + s), at(i + h)));
+    const wd = len(sub(at(i - h), at(i + h)));
+    score[i] = wd > 0.25 * w && wd < 1.9 * w ? dot(a, b) : 1;
+  }
+  const caps = [];
+  for (let i = 0; i < n; i++) {
+    if (score[i] > -0.55) continue;
+    let mn = true; for (let j = -h; j <= h && mn; j++) if (j && (score[((i + j) % n + n) % n] < score[i] || (score[((i + j) % n + n) % n] === score[i] && j < 0))) mn = false;
+    if (!mn) continue;
+    const A = [], B = []; for (let j = 0; j <= s; j++) { A.push(at(i - g - j)); B.push(at(i + g + j)); }
+    const LA = lineFit(A), LB = lineFit(B);
+    // Schenkel müssen gerade sein (Abweichung klein), sonst ist es kein Strichende
+    const dev = (L, Q) => { let m = 0; for (const q of Q) { const d = Math.abs((q[0] - L[0][0]) * L[1][1] - (q[1] - L[0][1]) * L[1][0]); if (d > m) m = d; } return m; };
+    if (dev(LA, A) > 0.2 * w + 0.5 || dev(LB, B) > 0.2 * w + 0.5) continue;
+    const dA = norm(sub(at(i - g), at(i - g - s))), dB = norm(sub(at(i + g + s), at(i + g)));
+    const u = norm(sub(dA, dB));
+    // Schrift: gleich breiter Strich mit parallelen Kanten. Spitz zulaufende Striche (Schraffur, Pinsel) bleiben, wie sie sind.
+    if (score[i] <= -0.8) {
+      const wNear = len(sub(at(i - g), at(i + g))), wFar = len(sub(at(i - g - s), at(i + g + s)));
+      if (wFar > 1.3 * wNear + 0.5 || Math.abs(LA[1][0] * LB[1][1] - LA[1][1] * LB[1][0]) > 0.17) continue;
+    }
+    // Richtung der Schnittkante aus der Vorlage: durch die Stellen, an denen sich die Kontur von den Schenkeln löst
+    const dl = (L, q) => Math.abs((q[0] - L[0][0]) * L[1][1] - (q[1] - L[0][1]) * L[1][0]);
+    let ja = i - g, jb = i + g;
+    for (let j = i - g; j < i; j++) if (dl(LA, at(j)) > 0.6) { ja = j; break; }
+    for (let j = i + g; j > i; j--) if (dl(LB, at(j)) > 0.6) { jb = j; break; }
+    let c = jb - ja >= 2 ? norm(sub(at(jb), at(ja))) : [-u[1], u[0]];
+    if (Math.abs(dot(c, [-u[1], u[0]])) < 0.5) c = [-u[1], u[0]];          // unplausibel: quer zum Strich
+    const c8 = Math.cos(20 * Math.PI / 180);
+    if (Math.abs(c[0]) > c8) c = [1, 0]; else if (Math.abs(c[1]) > c8) c = [0, 1];
+    let nr = [-c[1], c[0]]; if (dot(nr, u) < 0) nr = [-nr[0], -nr[1]];
+    let tip = at(i), tv = -1e9; for (let j = -g; j <= g; j++) { const v = dot(at(i + j), nr); if (v > tv) { tv = v; tip = at(i + j); } }
+    // Schenkel nur auf dem letzten Stück verlängern (örtliche Richtung): gebogene Striche wie beim C bleiben rund
+    const qa = at(ja - 1), qb = at(jb + 1);
+    const TA = [qa, norm(sub(qa, at(ja - 1 - Math.max(3, h))))], TB = [qb, norm(sub(at(jb + 1 + Math.max(3, h)), qb))];
+    const strA = dev(LA, A) <= 0.12 * w + 0.4, strB = dev(LB, B) <= 0.12 * w + 0.4;
+    const X1 = intersect(strA ? LA : TA, [tip, c]), X2 = intersect(strB ? LB : TB, [tip, c]);
+    if (!X1 || !X2) continue;
+    const cw = len(sub(X1, X2));
+    // Strichende (Schenkel parallel): Kante ≈ Strichbreite; spitze Schenkel (A-Spitze, V-Fuß): kurze Abflachung
+    const spitz = score[i] > -0.8;
+    if (cw < (spitz ? 0.12 : 0.4) * w || cw > (spitz ? 1.2 : 2.3) * w || len(sub(X1, at(i - g))) > 2.5 * w || len(sub(X2, at(i + g))) > 2.5 * w) continue;
+    caps.push({ i0: i - g, i1: i + g, X1, X2 });
+  }
+  if (!caps.length) return P;
+  // überlappende verwerfen, dann neu zusammensetzen: Innenpunkte des Endes durch die zwei Ecken ersetzen
+  caps.sort((a, b) => a.i0 - b.i0);
+  const inner = new Uint8Array(n), startAt = new Map();
+  for (const c of caps) {
+    let clash = false; for (let j = c.i0; j <= c.i1; j++) if (inner[((j % n) + n) % n] || startAt.has(((j % n) + n) % n)) { clash = true; break; }
+    if (clash) continue;
+    for (let j = c.i0 + 1; j < c.i1; j++) inner[((j % n) + n) % n] = 1;
+    startAt.set(((c.i0 % n) + n) % n, c);
+  }
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (inner[i]) continue;
+    out.push(P[i]);
+    const c = startAt.get(i); if (c) out.push(c.X1, c.X2);
+  }
+  return out;
+}
+
+/* Zusätzliche Ecken für feine Striche: zwei gerade Schenkel, die sich um ≥ 43° drehen – egal wie verschmiert die
+   Stelle dazwischen ist (A-Spitze, V-Fuß, Innenecken). Bögen fallen raus, weil ihre Schenkel nicht gerade sind. */
+function thinExtraCorners(at, n, f, closed, corners) {
+  const kL = Math.max(3, Math.round(2.5 * f)), s = Math.max(8, Math.round(6 * f)), tolD = 0.3;
+  const dev = (L, Q) => { let m = 0; for (const q of Q) { const d = Math.abs((q[0] - L[0][0]) * L[1][1] - (q[1] - L[0][1]) * L[1][0]); if (d > m) m = d; } return m; };
+  const T = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!closed && (i - kL - s < 0 || i + kL + s > n - 1)) continue;
+    const A = [], B = []; for (let j = 0; j <= s; j++) { A.push(at(i - kL - j)); B.push(at(i + kL + j)); }
+    const LA = lineFit(A), LB = lineFit(B);
+    if (dev(LA, A) > tolD || dev(LB, B) > tolD) continue;
+    const dA = norm(sub(at(i - kL), at(i - kL - s))), dB = norm(sub(at(i + kL + s), at(i + kL)));
+    T[i] = Math.acos(Math.max(-1, Math.min(1, dot(dA, dB))));
+  }
+  const add = [];
+  for (let i = 0; i < n; i++) {
+    if (T[i] < 0.75) continue;
+    let mx = true; for (let j = -kL; j <= kL && mx; j++) { if (!j) continue; const q = closed ? T[((i + j) % n + n) % n] : (T[i + j] || 0); if (q > T[i] || (q === T[i] && j < 0)) mx = false; }
+    if (!mx) continue;
+    let near = false; for (const c of corners) { const d = Math.abs(c - i); if (Math.min(d, closed ? n - d : d) <= 2 * kL) { near = true; break; } }
+    if (!near) add.push(i);
+  }
+  return add;
+}
+
+/* Feine Schrift: Punkte der verschmierten Eckrundung nahe einer rekonstruierten Ecke nicht mitfitten */
+function dropNearCorners(Q, r) {
+  if (Q.length < 6) return Q;
+  const a = Q[0], b = Q[Q.length - 1], keep = [a];
+  for (let i = 1; i < Q.length - 1; i++) if (len(sub(Q[i], a)) >= r && len(sub(Q[i], b)) >= r) keep.push(Q[i]);
+  keep.push(b);
+  return keep.length >= 5 ? keep : Q;
+}
+
 export function fitLoop(arr, o, ops, pts) { return emitBez(fitLoopBez(arr, o), o, ops, pts); }
 export function fitLoopBez(arr, o) {
   let P = resample(arr, 1);
+  if (o.capW) { const Q = squareCaps(P, o.capW); if (Q !== P) { const f = []; for (const q of Q) f.push(q[0], q[1]); P = resample(f, 1); } }
   const n = P.length; if (n < 4) return [];
   const at = i => P[((i % n) + n) % n];
   // Ecken auf leicht geglätteter Kontur suchen; Fenster k muss die Glättungsbreite überdecken
@@ -312,10 +420,12 @@ export function fitLoopBez(arr, o) {
       for (let j = -k; j <= k && isMax; j++) { if (!j) continue; const q = ang[((i + j) % n + n) % n]; if (q > ang[i] || (q === ang[i] && j < 0)) isMax = false; }
       if (!isMax) continue;
       // Präzise: echte Ecke = Richtungswechsel auf kleinem Raum (beim Bogen wächst er mit dem Abstand)
-      if (o.precise && n >= 8 * k && ang[i] < 1.3 && turn(i, 2 * k) > 1.8 * ang[i]) continue;
+      if (o.thin) { if (ang[i] < 0.96 && turn(i, 2 * k) > 1.45 * ang[i]) continue; }
+      else if (o.precise && n >= 8 * k && ang[i] < 1.3 && turn(i, 2 * k) > 1.8 * ang[i]) continue;
       corners.push(i);
     }
   }
+  if (o.thin && o.f && n >= 16 * o.f) { for (const c of thinExtraCorners(at, n, o.f, true, corners)) corners.push(c); corners.sort((a, b) => a - b); }
   const err2 = o.tol * o.tol, out = [];
   const ell = !corners.length && o.precise ? fitEllipse(smoothRun(P, o.smooth, true), o.ellFrac, o.arcTol) : null;
   if (ell) { for (const b of ell) out.push(b); }
@@ -341,7 +451,8 @@ export function fitLoopBez(arr, o) {
         const A = [], B = []; for (let j = k; j <= 3 * k; j++) { A.push(at(i0 - j)); B.push(at(i1 + j)); }
         // Strichende (Umkehr um fast 180°) nie zu einer Spitze zusammenlegen
         const dA = norm(sub(at(i0 - k), at(i0 - 3 * k))), dB = norm(sub(at(i1 + 3 * k), at(i1 + k)));
-        if (Math.acos(Math.max(-1, Math.min(1, dot(dA, dB)))) > 2.0) continue;
+        // Ausnahme feine Schrift: Schenkel laufen spitz zusammen (A-Spitze, V-Fuß) statt parallel wie beim Strichende
+        if (Math.acos(Math.max(-1, Math.min(1, dot(dA, dB)))) > 2.0 && !(o.thin && Math.abs(dA[0] * dB[1] - dA[1] * dB[0]) > 0.26)) continue;
         const X = intersect(lineFit(A), lineFit(B));
         if (!X || len(sub(X, at(i0 + (gap >> 1)))) > 0.35 * o.mergeLen) continue;
         const mid = (i0 + (gap >> 1)) % n;
@@ -356,16 +467,19 @@ export function fitLoopBez(arr, o) {
       if (cpFixed.has(i)) return cpFixed.get(i).X;
       // Schenkel nicht über die Nachbarecke hinaus messen (sonst Spitzen an kurzen Strichenden)
       const gp = nc0 > 1 ? ((i - corners[(c - 1 + nc0) % nc0]) % n + n) % n || n : n, gn = nc0 > 1 ? ((corners[(c + 1) % nc0] - i) % n + n) % n || n : n;
-      const ja = Math.max(2, Math.min(3 * k, Math.floor(gp / 2))), jb = Math.max(2, Math.min(3 * k, Math.floor(gn / 2)));
-      const A = [], B = []; for (let j = Math.min(k, Math.ceil(ja / 3)); j <= ja; j++) A.push(at(i - j)); for (let j = Math.min(k, Math.ceil(jb / 3)); j <= jb; j++) B.push(at(i + j));
+      const th = o.thin && o.f, km = th ? 6 * k : 3 * k;
+      const ja = Math.max(2, Math.min(km, Math.floor(gp / 2))), jb = Math.max(2, Math.min(km, Math.floor(gn / 2)));
+      const j0a = th ? Math.min(Math.round(2 * o.f), Math.ceil(ja / 2)) : Math.min(k, Math.ceil(ja / 3)), j0b = th ? Math.min(Math.round(2 * o.f), Math.ceil(jb / 2)) : Math.min(k, Math.ceil(jb / 3));
+      const A = [], B = []; for (let j = j0a; j <= ja; j++) A.push(at(i - j)); for (let j = j0b; j <= jb; j++) B.push(at(i + j));
       const X = A.length > 1 && B.length > 1 ? intersect(lineFit(A), lineFit(B)) : null;
-      return X && len(sub(X, at(i))) < Math.min(2.5 * k, 0.45 * Math.min(gp, gn)) ? X : at(i);
+      return X && len(sub(X, at(i))) < Math.min(th ? 2.2 * o.f : 2.5 * k, 0.45 * Math.min(gp, gn)) ? X : at(i);
     });
     const segs = [];
     for (let c = 0; c < corners.length; c++) {
       const i0 = corners[c], i1 = c + 1 < corners.length ? corners[c + 1] : corners[0] + n;
       const sk0 = cpFixed.has(corners[c]) ? cpFixed.get(corners[c]).after + k : 0, sk1 = cpFixed.has(corners[(c + 1) % corners.length]) ? cpFixed.get(corners[(c + 1) % corners.length]).before + k : 0;
       let Q = [cp[c]]; for (let i = i0 + 1 + sk0; i < i1 - sk1; i++) Q.push(at(i)); Q.push(cp[(c + 1) % corners.length]);
+      if (o.thin && o.f) Q = dropNearCorners(Q, 2.2 * o.f);
       Q = smoothRun(Q, o.smooth, false);
       // Gerade? (alle Punkte nah an der Sehne)
       if (o.precise) {
@@ -433,6 +547,7 @@ export function fitOpenBez(arr, o) {
   }
   const last = P0[P0.length - 1];
   if (len(sub(P[P.length - 1], last)) < 0.4 && P.length > 1) P[P.length - 1] = last; else P.push(last);
+  if (o.capW) { const Q = squareCaps(P, o.capW, false); if (Q !== P) { P.length = 0; P.push(Q[0]); for (let i = 1; i < Q.length; i++) { const a = Q[i - 1], b = Q[i], L = len(sub(b, a)); for (let t = 1; t < L; t += 1) P.push([a[0] + (b[0] - a[0]) * t / L, a[1] + (b[1] - a[1]) * t / L]); P.push(b); } } }
   const n = P.length;
   const lineSeg = (A, B) => Object.assign([A, A, B, B], { line: true });
   if (n < 4) return [lineSeg(P[0], P[n - 1])];
@@ -447,21 +562,26 @@ export function fitOpenBez(arr, o) {
     let isMax = true;
     for (let j = -k; j <= k && isMax; j++) { if (!j) continue; const q = ang[i + j] || 0; if (q > ang[i] || (q === ang[i] && j < 0)) isMax = false; }
     if (!isMax) continue;
-    if (o.precise && i - 2 * k >= 0 && i + 2 * k <= n - 1 && ang[i] < 1.3 && turn(i, 2 * k) > 1.8 * ang[i]) continue;
+    if (o.thin) { if (i - 2 * k >= 0 && i + 2 * k <= n - 1 && ang[i] < 0.96 && turn(i, 2 * k) > 1.45 * ang[i]) continue; }
+    else if (o.precise && i - 2 * k >= 0 && i + 2 * k <= n - 1 && ang[i] < 1.3 && turn(i, 2 * k) > 1.8 * ang[i]) continue;
     corners.push(i);
   }
+  if (o.thin && o.f) { for (const c of thinExtraCorners(i => P[Math.max(0, Math.min(n - 1, i))], n, o.f, false, corners)) corners.push(c); corners.sort((a, b) => a - b); }
   const idx = [0, ...corners, n - 1];
   const cp = idx.map((i, c) => {
     if (c === 0 || c === idx.length - 1) return P[i];
     const gp = i - idx[c - 1], gn = idx[c + 1] - i;
-    const ja = Math.max(2, Math.min(3 * k, Math.floor(gp / 2))), jb = Math.max(2, Math.min(3 * k, Math.floor(gn / 2)));
-    const A = [], B = []; for (let j = Math.min(k, Math.ceil(ja / 3)); j <= ja; j++) A.push(P[i - j]); for (let j = Math.min(k, Math.ceil(jb / 3)); j <= jb; j++) B.push(P[i + j]);
+    const th = o.thin && o.f, km = th ? 6 * k : 3 * k;
+    const ja = Math.max(2, Math.min(km, Math.floor(gp / 2))), jb = Math.max(2, Math.min(km, Math.floor(gn / 2)));
+    const j0a = th ? Math.min(Math.round(2 * o.f), Math.ceil(ja / 2)) : Math.min(k, Math.ceil(ja / 3)), j0b = th ? Math.min(Math.round(2 * o.f), Math.ceil(jb / 2)) : Math.min(k, Math.ceil(jb / 3));
+    const A = [], B = []; for (let j = j0a; j <= ja; j++) A.push(P[i - j]); for (let j = j0b; j <= jb; j++) B.push(P[i + j]);
     const X = A.length > 1 && B.length > 1 ? intersect(lineFit(A), lineFit(B)) : null;
-    return X && len(sub(X, P[i])) < Math.min(2.5 * k, 0.45 * Math.min(gp, gn)) ? X : P[i];
+    return X && len(sub(X, P[i])) < Math.min(th ? 2.2 * o.f : 2.5 * k, 0.45 * Math.min(gp, gn)) ? X : P[i];
   });
   const err2 = o.tol * o.tol, out = [];
   for (let c = 0; c + 1 < idx.length; c++) {
     let Q = [cp[c]]; for (let i = idx[c] + 1; i < idx[c + 1]; i++) Q.push(P[i]); Q.push(cp[c + 1]);
+    if (o.thin && o.f) Q = dropNearCorners(Q, 2.2 * o.f);
     Q = smoothRun(Q, o.smooth, false);
     const a = Q[0], b = Q[Q.length - 1], ch = sub(b, a), L = len(ch) || 1, nx = -ch[1] / L, ny = ch[0] / L;
     let md = 0; for (const q of Q) md = Math.max(md, Math.abs((q[0] - a[0]) * nx + (q[1] - a[1]) * ny));
@@ -475,8 +595,56 @@ export function fitOpenBez(arr, o) {
   return out;
 }
 // Optionen wie traceMask (für die angrenzende Zerlegung)
+/* Örtliche Strichstärke: Abstand zur nächsten fremden Fläche (Chamfer 3-4), dann Maximum im Umkreis R.
+   Ergebnis ≈ Strichbreite an jedem Pixel (dünne Schrift klein, große Flächen ≥ 2R). lab: Uint8Array */
+export function strokeWidthMap(lab, W, H, R) {
+  const N = W * H, D = new Uint16Array(N), BIG = 65000;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, v = lab[i];
+    D[i] = (x > 0 && lab[i - 1] !== v) || (x < W - 1 && lab[i + 1] !== v) || (y > 0 && lab[i - W] !== v) || (y < H - 1 && lab[i + W] !== v) ? 3 : BIG;
+  }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x; let d = D[i];
+    if (x > 0) d = Math.min(d, D[i - 1] + 3);
+    if (y > 0) { d = Math.min(d, D[i - W] + 3); if (x > 0) d = Math.min(d, D[i - W - 1] + 4); if (x < W - 1) d = Math.min(d, D[i - W + 1] + 4); }
+    D[i] = d;
+  }
+  for (let y = H - 1; y >= 0; y--) for (let x = W - 1; x >= 0; x--) {
+    const i = y * W + x; let d = D[i];
+    if (x < W - 1) d = Math.min(d, D[i + 1] + 3);
+    if (y < H - 1) { d = Math.min(d, D[i + W] + 3); if (x < W - 1) d = Math.min(d, D[i + W + 1] + 4); if (x > 0) d = Math.min(d, D[i + W - 1] + 4); }
+    D[i] = d;
+  }
+  // Maximum je Fläche im Quadrat ±R (zeilen-, dann spaltenweise), nur innerhalb derselben Farbe
+  const A = new Float32Array(N), B = new Float32Array(N);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, v = lab[i]; let m = D[i];
+    for (let d = 1; d <= R; d++) { if (x - d >= 0 && lab[i - d] === v && D[i - d] > m) m = D[i - d]; if (x + d < W && lab[i + d] === v && D[i + d] > m) m = D[i + d]; }
+    A[i] = m;
+  }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const i = y * W + x, v = lab[i]; let m = A[i];
+    for (let d = 1; d <= R; d++) { if (y - d >= 0 && lab[i - d * W] === v && A[i - d * W] > m) m = A[i - d * W]; if (y + d < H && lab[i + d * W] === v && A[i + d * W] > m) m = A[i + d * W]; }
+    B[i] = 2 * m / 3 - 1;   // Chamfer-Einheiten → Pixel, Randpixel zählt halb
+  }
+  return B;
+}
+/* Optionen für feine Striche (Breite w in Arbeitspixeln): Eckenfenster und Glättung an die Strichbreite binden,
+   sonst verschmelzen die zwei Ecken eines Strichendes zu einer Rundung oder Spitze */
+export function thinOpts(o, w) {
+  if (!(w > 0) || w >= 4 * o.k) return o;
+  return Object.assign({}, o, {
+    k: Math.max(2, Math.min(o.k, o.f ? Math.round(1.3 * o.f) : Math.round(0.33 * w))),
+    cornerSmooth: Math.min(o.cornerSmooth || 1e9, 0.1 * w),
+    smooth: Math.min(o.smooth, Math.max(0.5, 0.12 * w)),
+    mergeLen: Math.min(o.mergeLen || 0, Math.round(1.5 * w)),
+    corner: Math.min(o.corner, 50 * Math.PI / 180), thin: true, capW: o.precise && w >= 2.5 ? w : 0
+  });
+}
+export function pctl(arr, p) { if (!arr.length) return 0; const a = Float32Array.from(arr).sort(); return a[Math.min(a.length - 1, Math.floor(p * a.length))]; }
+
 export function fitOptions(opts, thick) {
-  return { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.precise ? Math.min(opts.smoothPts ?? 2, Math.max(0.8, 0.2 * thick)) : (opts.smoothPts ?? 2), precise: !!opts.precise, cornerSmooth: opts.cornerSmooth, mergeLen: opts.mergeLen || 0, arcTol: opts.arcTol || 1, ellFrac: opts.ellFrac || 0.04, lineTol: opts.lineTol || 0.6, snapTan: opts.snapTan || 0.02, snapMin: opts.snapMin || 8 };
+  return { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.precise ? Math.min(opts.smoothPts ?? 2, Math.max(0.8, 0.2 * thick)) : (opts.smoothPts ?? 2), precise: !!opts.precise, cornerSmooth: opts.cornerSmooth, mergeLen: opts.mergeLen || 0, arcTol: opts.arcTol || 1, ellFrac: opts.ellFrac || 0.04, lineTol: opts.lineTol || 0.6, snapTan: opts.snapTan || 0.02, snapMin: opts.snapMin || 8, f: opts.f || 0 };
 }
 
 /* ---------- Haupteinstieg ---------- */
@@ -499,12 +667,15 @@ export function traceMask(mask, W, H, opts, field) {
   for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) { const i = y * W + x; if (!mask[i]) continue; ar++; if (!mask[i - 1] || !mask[i + 1] || !mask[i - W] || !mask[i + W]) bd++; }
   const thick = bd ? 2 * ar / bd : 1e9;
   const ops = [], pts = [], o = { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.precise ? Math.min(opts.smoothPts ?? 2, Math.max(0.8, 0.2 * thick)) : (opts.smoothPts ?? 2), precise: !!opts.precise, cornerSmooth: opts.cornerSmooth, mergeLen: opts.mergeLen || 0, arcTol: opts.arcTol || 1, ellFrac: opts.ellFrac || 0.04, lineTol: opts.lineTol || 0.6, snapTan: opts.snapTan || 0.02, snapMin: opts.snapMin || 8 };
+  const SW = opts.precise && opts.thinR ? strokeWidthMap(mask, W, H, opts.thinR) : null;
   for (const L of loops) {
     // Fläche der Kontur (Krümel aus dem Weichzeichnen verwerfen)
     let a = 0; for (let i = 0, n = L.length / 2; i < n; i++) { const j = (i + 1) % n; a += L[2 * i] * L[2 * j + 1] - L[2 * j] * L[2 * i + 1]; }
     if (Math.abs(a / 2) < Math.max(1, opts.speck * 0.5)) continue;
     for (let i = 0; i < L.length; i++) L[i] -= pad - 0.5;
-    fitLoop(L, o, ops, pts);
+    let oL = o;
+    if (SW) { const ws = []; for (let i = 0; i < L.length; i += 2) { const x = Math.min(W - 1, Math.max(0, L[i] | 0)), y = Math.min(H - 1, Math.max(0, L[i + 1] | 0)); let m = 1e9; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const xx = x + dx, yy = y + dy; if (xx >= 0 && yy >= 0 && xx < W && yy < H && SW[yy * W + xx] < m) m = SW[yy * W + xx]; } ws.push(m); } oL = thinOpts(o, pctl(ws, 0.3)); }
+    fitLoop(L, oL, ops, pts);
   }
   return { ops, pts };
 }

@@ -40,6 +40,7 @@ Was die App macht
       oder beibehalten
    4. Dateiformat im Klappmenü wählen (EPS, AI, SVG, PDF, EMF) und RGB oder CMYK.
       Farbflächen: „Angrenzend“ (Standard) oder „Gestapelt“ (siehe Punkt 5).
+      „Feine Schrift und Linien schärfen“ ist standardmäßig an (siehe Punkt 5).
       Optional Hausfarben aus dem Styleguide eintragen (siehe Punkt 5).
    5. Einzeln herunterladen oder alle als ZIP
    Die Vorschau zeigt Original und Vektor nebeneinander (Regler ziehen),
@@ -74,6 +75,12 @@ Was die App macht
      Flächen bei starker Vergrößerung eine hauchfeine helle Linie. Das ist
      eine Darstellungseigenheit der Kantenglättung (wie in Illustrator), im
      Druck und im RIP ist die Kante geschlossen.
+   - Feine Schrift und Linien schärfen (Standard an): Bei dünnen Strichen
+     (z. B. Unterzeilen wie „Creative Agency“) werden Strichenden gerade
+     abgeschnitten, Ecken scharf rekonstruiert und spitze Stellen (A-Spitze,
+     V-Fuß) sauber abgeflacht statt als Stachel ausgegeben. Spitz zulaufende
+     Pinsel- und Schraffurstriche bleiben unverändert. Bei handgezeichneten
+     Vorlagen kann die Funktion abgeschaltet werden.
    - Hausfarben: Einträge wie  #C8102E,  0/100/80/0,  C100 M60 Y0 K20,
      rgb(18,38,66)  oder mit Namen  Rot: 0/100/80/0 #C8102E.  Erkannte Farben
      werden der nächsten Hausfarbe zugeordnet (bis ΔE 20), mit „Nur Hausfarben

@@ -658,7 +658,7 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
     snapTan: 0.026, snapMin: 6 * f,
     smoothPts: (S.fsm ?? (0.5 + 3 * noisy)) * (0.4 + 1.2 * sm01) * f + 0.6,
     k: Math.max(3, Math.round(1.6 * Math.sqrt(f)), Math.ceil(1.8 * f)),
-    cornerSmooth: 0.3 * f, mergeLen: f >= 1.8 ? Math.round(7 * f) : 0,
+    cornerSmooth: 0.3 * f, mergeLen: f >= 1.8 ? Math.round(7 * f) : 0, thinR: S.fine === "off" ? 0 : Math.ceil(5 * f) + 2, f,
     arcTol: Math.max(0.8, f * (0.35 + 0.35 * noisy)), ellFrac: 0.035 + 0.025 * noisy
   } : {
     speck,
@@ -676,7 +676,7 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
   const abut = (S.method || "abut") === "abut" && (P.kind === "color" || P.kind === "gray") && order.length > 1;
   if (abut && motiv !== "foto") {
     const palR = order.map(c => palette[c]);
-    for (let p = 0; p < 2; p++) if (!dissolveSlivers(rankMap, W, H, 0.6 * f + 0.6, palR, j => [R0[j], G0[j], B0[j]], bgInfo || null)) break;
+    for (let p = 0; p < 2; p++) if (!dissolveSlivers(rankMap, W, H, 0.6 * f + 1.2, palR, j => [R0[j], G0[j], B0[j]], bgInfo || null)) break;
   }
   if (abut) {
     prog("Flächen werden nachgezeichnet", 0.35);
@@ -706,6 +706,8 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
       const g = FS[h]; if (!g) return () => 0;
       return (x, y) => { const xx = x - g.x0 + pad, yy = y - g.y0 + pad; return xx < 0 || yy < 0 || xx >= g.PW || yy >= g.PH ? 0 : g.Q[yy * g.PW + xx] / 255; };
     };
+    // Nach der Zuordnung aus den Feldern noch einmal Säume und Krümel auflösen
+    if (motiv !== "foto") for (let p = 0; p < 2; p++) if (!dissolveSlivers(NL, W, H, 0.6 * f + 1.2, palR, j => [R0[j], G0[j], B0[j]], bgInfo || null)) break;
     const res = planarTrace(NL, W, H, order.length, topts, null, rad, null, fieldFor);
     res.forEach((t, r) => {
       if (!t.ops.length) return;

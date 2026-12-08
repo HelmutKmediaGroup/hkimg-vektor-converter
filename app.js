@@ -10,7 +10,7 @@ const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform 
 const MOBILE = IOS || /Android/i.test(navigator.userAgent) || matchMedia("(pointer:coarse)").matches;
 
 /* ---------- Einstellungen ---------- */
-const DEF = { motiv: "logo", preset: "hoch", colors: 24, threshold: 0, detail: 60, smooth: 50, bg: "auto", fmt: "eps", cmyk: false, house: [], houseOnly: false, method: "abut" };
+const DEF = { motiv: "logo", preset: "hoch", colors: 24, threshold: 0, detail: 60, smooth: 50, bg: "auto", fmt: "eps", cmyk: false, house: [], houseOnly: false, method: "abut", fine: true };
 let S = Object.assign({}, DEF, { house: [] });
 try { const o = JSON.parse(localStorage.getItem("hkimg-vektor") || "{}"); for (const k in DEF) if (k in o && typeof o[k] === typeof DEF[k] && Array.isArray(o[k]) === Array.isArray(DEF[k])) S[k] = Array.isArray(o[k]) ? o[k].filter(t => typeof t === "string").slice(0, 40) : o[k]; } catch (e) { }
 if (!PRESETS[S.preset]) S.preset = "hoch";
@@ -34,6 +34,7 @@ function syncUI() {
   document.querySelector(`input[name=motiv][value=${S.motiv}]`).checked = true;
   document.querySelector(`input[name=cs][value=${S.cmyk ? "cmyk" : "rgb"}]`).checked = true;
   document.querySelector(`input[name=meth][value=${S.method === "stack" ? "stack" : "abut"}]`).checked = true;
+  $("fine-on").checked = !!S.fine;
   selPreset.value = S.preset; $("f-bg").value = S.bg; $("f-fmt").value = S.fmt;
   const P = PRESETS[S.preset];
   const color = P.kind === "color" || P.kind === "gray";
@@ -144,7 +145,7 @@ function call(msg, prog, prev, mask) {
 newWorker();
 
 function traceSettings() {
-  return { motiv: S.motiv, preset: S.preset, colors: S.colors, threshold: S.threshold, detail: S.detail, smooth: S.smooth, bg: S.bg, method: S.method, limit: MOBILE ? 2400 : 3600 };
+  return { motiv: S.motiv, preset: S.preset, colors: S.colors, threshold: S.threshold, detail: S.detail, smooth: S.smooth, bg: S.bg, method: S.method, fine: S.fine ? "auto" : "off", limit: MOBILE ? 2400 : 3600 };
 }
 function restart(all = true) {
   GEN++; newWorker();
@@ -494,6 +495,7 @@ $("house-in").addEventListener("input", () => { $("house-err").textContent = "";
 $("house-list").addEventListener("click", e => { const b = e.target.closest("button[data-i]"); if (!b) return; S.house.splice(+b.dataset.i, 1); houseChanged(); });
 $("house-only").addEventListener("change", e => { S.houseOnly = e.target.checked; houseChanged(); });
 drawHouse();
+$("fine-on").addEventListener("change", e => { S.fine = e.target.checked; retrace(0); });
 document.querySelectorAll("input[name=meth]").forEach(r => r.addEventListener("change", () => { S.method = r.value; retrace(0); }));
 document.querySelectorAll("input[name=cs]").forEach(r => r.addEventListener("change", () => { S.cmyk = r.value === "cmyk"; reformat(); }));
 

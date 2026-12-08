@@ -6,6 +6,7 @@ Rastergrafiken in Vektordateien umwandeln, direkt im Gerät, auch ohne Internet.
 - **Ausgabe:** EPS (mit TIFF-Vorschaubild), AI (PDF-kompatibel), SVG, PDF, EMF für Word/PowerPoint/Excel, auf Wunsch alle als ZIP
 - **Farbraum:** RGB oder CMYK (FOGRA39), Schwarz und Grau nur in K
 - **Farbflächen angrenzend:** jede Farbe nur dort, wo sie sichtbar ist – keine Farbe darunter, gemeinsame Kanten exakt geteilt (umschaltbar auf „Gestapelt“)
+- **Feine Schrift schärfen:** dünne Schriften und Linien mit geraden Strichenden und scharfen Ecken statt Rundungen und Spitzen
 - **Hausfarben:** HEX, RGB oder CMYK aus dem Styleguide eintragen; CMYK-Werte landen unverändert in EPS, PDF und AI
 - **Vorgaben wie im Illustrator-Bildnachzeichner:** Hohe/Niedrige Farbtreue, 2/3/4/5/6/12 Farben, Graustufen, Schwarz-Weiß-Logo, Skizzengrafik, Silhouetten, Strichgrafik, Technische Zeichnung
 - **Hintergrund:** automatisch entfernen oder KI-Freistellung im Gerät (kein externer Dienst)
