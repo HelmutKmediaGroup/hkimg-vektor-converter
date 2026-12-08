@@ -73,6 +73,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .fld label .opt{font-weight:400;color:var(--faint)}
 .house-err{font-size:11.5px;color:#c0392b;min-height:0}
 .house-err:empty{display:none}
+.upd-toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:9999;background:var(--accent);color:var(--accent-fg);border:0;border-radius:10px;padding:12px 18px;font:inherit;font-weight:700;box-shadow:0 8px 24px rgba(0,0,0,.25);cursor:pointer}
 .font-row{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 6px}
 .font-row .mini{padding:8px 12px}
 .mini.ghost{background:transparent;color:var(--accent)}
@@ -474,7 +475,17 @@ html::-webkit-scrollbar-thumb:hover{background:#45c7cc}
 <div class="toast" id="toast" role="status"></div>
 <script type="module" src="app.js"></script>
 <script>
-if("serviceWorker" in navigator&&location.protocol!=="file:"){window.addEventListener("load",()=>{navigator.serviceWorker.register("sw.js").catch(()=>{})})}
+if("serviceWorker" in navigator&&location.protocol!=="file:"){
+  // Updates sofort übernehmen: neue Version lädt beim Öffnen, Seite lädt einmal neu (nur wenn gerade nichts bearbeitet wird)
+  const hadCtl=!!navigator.serviceWorker.controller;let reloaded=false;
+  navigator.serviceWorker.addEventListener("controllerchange",()=>{
+    if(!hadCtl||reloaded)return;reloaded=true;
+    const busy=window.__hkimg&&window.__hkimg.FILES&&window.__hkimg.FILES.length;
+    if(!busy){location.reload();return;}
+    const b=document.createElement("button");b.type="button";b.className="upd-toast";b.textContent="Neue Version verfügbar – jetzt neu laden";b.onclick=()=>location.reload();document.body.appendChild(b);
+  });
+  window.addEventListener("load",()=>{navigator.serviceWorker.register("sw.js").then(r=>{r.update().catch(()=>{});document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="visible")r.update().catch(()=>{})})}).catch(()=>{})});
+}
 </script>
 </body>
 </html>

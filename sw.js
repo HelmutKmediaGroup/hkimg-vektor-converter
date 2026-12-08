@@ -1,5 +1,5 @@
-/* HKIMG Vektor-Converter – Offline-Cache. Version 2026-12-08f */
-const CACHE = "hkimg-vektor-20261208f";
+/* HKIMG Vektor-Converter – Offline-Cache. Version 2026-12-08g */
+const CACHE = "hkimg-vektor-20261208g";
 const KI_CACHE = "hkimg-vektor-ki";
 const FONT_CACHE = "hkimg-vektor-fonts-1";
 const FILES = ["index.html", "app.js", "worker.js", "tracer.js", "ki.js", "decoders.js", "export.js", "presets.js", "house.js", "planar.js", "fontmatch.js", "fonttext.js", "fontlib.js", "cmyk-lut.js", "fonts.css", "manifest.webmanifest",
