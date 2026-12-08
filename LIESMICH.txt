@@ -34,7 +34,7 @@ Was die App macht
    1. Dateien hochladen (mehrere gleichzeitig, bis 300 MB je Datei)
    2. Motiv wählen (Logo / Illustration / Foto) und Vorgabe wie im
       Illustrator-Bildnachzeichner: Hohe Farbtreue, Niedrige Farbtreue,
-      3/6/12 Farben, Graustufen, Schwarz-Weiß-Logo, Skizzengrafik,
+      2/3/4/5/6/12 Farben, Graustufen, Schwarz-Weiß-Logo, Skizzengrafik,
       Silhouetten, Strichgrafik, Technische Zeichnung
    3. Hintergrund: automatisch entfernen, überall entfernen, KI-Freistellung
       oder beibehalten
@@ -61,6 +61,9 @@ Was die App macht
    - Fotos werden als Farbflächen nachgebaut (Posterisierung). Viele Farben
      ergeben große Dateien.
    - Strichgrafik erzeugt gefüllte Konturen, keine Mittellinien.
+   - 2 bis 12 Farben: Höchstzahl der Farben. Kantensäume (Mischfarben aus der
+     Kantenglättung) zählen nicht mit. Hat das Logo weniger Farben, bleiben es
+     weniger. Bei Fotos gehen kleine, farbige Details eher verloren.
    - Hausfarben: Einträge wie  #C8102E,  0/100/80/0,  C100 M60 Y0 K20,
      rgb(18,38,66)  oder mit Namen  Rot: 0/100/80/0 #C8102E.  Erkannte Farben
      werden der nächsten Hausfarbe zugeordnet (bis ΔE 20), mit „Nur Hausfarben

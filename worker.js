@@ -120,6 +120,47 @@ function oklab(r, g, b, out, o) {
   out[o + 2] = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
 }
 function lin2srgb(v) { v = Math.max(0, Math.min(1, v)); return Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)); }
+// Gruppen zusammenlegen bis nur noch n übrig sind (Ward: kleinste Zunahme der Streuung zuerst)
+function mergeToN(samp, ns, C, k, n, ends = []) {
+  const cnt = new Float64Array(k), sum = new Float64Array(k * 3);
+  for (let i = 0; i < ns; i++) {
+    let b = 0, bd = Infinity; for (let q = 0; q < k; q++) { const d = (samp[i * 3] - C[q * 3]) ** 2 + (samp[i * 3 + 1] - C[q * 3 + 1]) ** 2 + (samp[i * 3 + 2] - C[q * 3 + 2]) ** 2; if (d < bd) { bd = d; b = q; } }
+    cnt[b]++; sum[b * 3] += samp[i * 3]; sum[b * 3 + 1] += samp[i * 3 + 1]; sum[b * 3 + 2] += samp[i * 3 + 2];
+  }
+  const alive = []; for (let q = 0; q < k; q++) if (cnt[q] > 0) alive.push(q);
+  const cen = q => [sum[q * 3] / cnt[q], sum[q * 3 + 1] / cnt[q], sum[q * 3 + 2] / cnt[q]];
+  const d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
+  const into = (q, p) => { cnt[p] += cnt[q]; for (let j = 0; j < 3; j++) sum[p * 3 + j] += sum[q * 3 + j]; alive.splice(alive.indexOf(q), 1); };
+  // 1. Mischfarben aus der Kantenglättung (liegen zwischen zwei größeren Farben oder Farbe und Hintergrund) auflösen,
+  //    damit „3 Farben“ bei einem zweifarbigen Logo nicht einen Kantensaum als dritte Farbe behält
+  for (let changed = true; changed && alive.length > 1;) {
+    changed = false;
+    const order = alive.slice().sort((a, b) => cnt[a] - cnt[b]);
+    for (const c of order) {
+      const pc = cen(c), others = alive.filter(q => q !== c).map(q => ({ p: cen(q), w: cnt[q], q }));
+      const E = others.concat(ends.map(e => ({ p: e, w: Infinity, q: -1 })));
+      let blend = false;
+      for (let a = 0; a < E.length && !blend; a++) for (let b = a + 1; b < E.length && !blend; b++)
+        if (cnt[c] < 0.5 * Math.min(E[a].w, E[b].w) && (E[a].q >= 0 || E[b].q >= 0) && isBlend(pc, E[a].p, E[b].p, 0.025)) blend = true;
+      if (!blend) continue;
+      let t = others[0].q, td = Infinity; for (const o of others) { const d = d2(pc, o.p); if (d < td) { td = d; t = o.q; } }
+      into(c, t); changed = true; break;
+    }
+  }
+  // 2. Auf die gewünschte Anzahl zusammenlegen
+  while (alive.length > n) {
+    let best = null, bc = Infinity;
+    for (let a = 0; a < alive.length; a++) for (let b = a + 1; b < alive.length; b++) {
+      const p = alive[a], q = alive[b], cp = cen(p), cq = cen(q);
+      const cost = cnt[p] * cnt[q] / (cnt[p] + cnt[q]) * ((cp[0] - cq[0]) ** 2 + (cp[1] - cq[1]) ** 2 + (cp[2] - cq[2]) ** 2);
+      if (cost < bc) { bc = cost; best = [a, b]; }
+    }
+    into(alive[best[1]], alive[best[0]]);
+  }
+  const C2 = new Float32Array(alive.length * 3); alive.forEach((q, j) => C2.set(cen(q), j * 3));
+  return { C: C2, k: alive.length };
+}
+
 // CIELAB (D65) für Farbabstände in ΔE
 function cielab(r, g, b) {
   const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
@@ -424,11 +465,19 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
       n++;
     }
     if (!n) { for (let i = 0; i < N; i++) if (opaque[i]) { oklab(R[i], G[i], B[i], samp, 0); n = 1; break; } }
-    let { C, k } = kmeans(samp, n, Math.min(nCol, n), 24, gray);
+    // Feste Farbanzahl (2, 3, 4 … Farben): erst feiner aufteilen, dann die „billigsten“ Gruppen zusammenlegen.
+    // Mischfarben aus der Kantenglättung liegen zwischen echten Farben und verschwinden so zuerst.
+    const fixedN = typeof P.colors === "number" && P.kind === "color";
+    let { C, k } = kmeans(samp, n, Math.min(fixedN ? Math.min(24, nCol * 3 + 2) : nCol, n), 24, gray);
+    if (fixedN && k > 1) {
+      const lb = rgb => { const t = new Float32Array(3); oklab(rgb[0], rgb[1], rgb[2], t, 0); return t; };
+      const ends = bgInfo ? [lb(bgInfo)] : hasAlpha ? [lb([255, 255, 255]), lb([0, 0, 0])] : [];
+      ({ C, k } = mergeToN(samp, n, C, k, nCol, ends));
+    }
     // Kleine, aber deutlich andere Farben (z. B. farbiges Logo auf großer Fläche) nicht verlieren:
     // Stichproben weit weg von allen Zentren getrennt clustern und als eigene Farben aufnehmen
     const distinct = new Set();
-    if (!gray && n > 50) {
+    if (!gray && !fixedN && n > 50) {
       const far = [];
       for (let i = 0; i < n; i++) {
         let bd = Infinity; for (let q = 0; q < k; q++) { const dd = (samp[i * 3] - C[q * 3]) ** 2 + (samp[i * 3 + 1] - C[q * 3 + 1]) ** 2 + (samp[i * 3 + 2] - C[q * 3 + 2]) ** 2; if (dd < bd) bd = dd; }
