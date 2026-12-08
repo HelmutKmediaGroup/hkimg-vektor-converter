@@ -1,7 +1,8 @@
 /* HKIMG Vektor-Converter – Rechenkern (läuft im Hintergrund-Thread).
    Ablauf: Datei lesen → Arbeitsauflösung → Hintergrund freistellen → glätten →
    Farben reduzieren → Störpixel entfernen → je Farbebene mit dem eigenen Nachzeichner (tracer.js) in Bézierkurven umsetzen. */
-import { traceMask } from "./tracer.js";
+import { traceMask, gaussField } from "./tracer.js";
+import { dissolveSlivers, planarTrace } from "./planar.js";
 import { aiMask } from "./ki.js";
 import { decodeImage } from "./decoders.js";
 import { PRESETS } from "./presets.js";
@@ -588,7 +589,7 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
       const cnt = new Float64Array(palette.length); for (let i = 0; i < N; i++) if (labels[i] < palette.length) cnt[labels[i]]++;
       const ok = palette.map(p => cielab(p[0], p[1], p[2]));
       // Bei verrauschten Vorlagen (starkes JPEG) liegen Töne einer Fläche weiter auseinander
-      const nz = refinePalette.noise || 0, mergeDE = 3.5 + Math.min(12, Math.max(0, nz - 2) * 2);
+      const nz = refinePalette.noise || 0, mergeDE = 5 + Math.min(12, Math.max(0, nz - 2) * 2);
       const to = palette.map((_, c) => c);
       const idx = palette.map((_, c) => c).sort((a, b) => cnt[b] - cnt[a]);
       for (let a = 0; a < idx.length; a++) for (let b = a + 1; b < idx.length; b++) {
@@ -670,6 +671,51 @@ async function vectorize(src0, S, prog, cachedMask, onMask) {
   const layers = [];
   let subpaths = 0, nodes = 0;
   const fx = blk ? f / blk.b : f, ox = blk ? blk.px : 0, oy = blk ? blk.py : 0;
+  // Methode „Angrenzend“: jede Farbe bekommt alle darüberliegenden Farben ausgestanzt (keine Farbe darunter).
+  // Vorher dünne Mischsäume der Kantenglättung auflösen – gestapelt lagen sie unsichtbar unter der oberen Farbe.
+  const abut = (S.method || "abut") === "abut" && (P.kind === "color" || P.kind === "gray") && order.length > 1;
+  if (abut && motiv !== "foto") {
+    const palR = order.map(c => palette[c]);
+    for (let p = 0; p < 2; p++) if (!dissolveSlivers(rankMap, W, H, 0.6 * f + 0.6, palR, j => [R0[j], G0[j], B0[j]], bgInfo || null)) break;
+  }
+  if (abut) {
+    prog("Flächen werden nachgezeichnet", 0.35);
+    const palR = order.map(c => palette[c]), BG = bgInfo && { rgb: bgInfo, R: Rp, G: Gp, B: Bp, A: Ap };
+    const rm = rankMap, rad = Math.ceil(1.3 * f) + 1;
+    // Feld je Farbe wie beim Einzelnachzeichnen: Kantenfeld der Maske „≥ h“, gaußgeglättet.
+    // Daraus entsteht auch die Zuordnung: Pixel gehört zur höchsten Farbe, deren Feld ≥ 0,5 ist –
+    // so folgen die gemeinsamen Kanten den geglätteten Konturen statt den verrauschten Pixelgrenzen.
+    const NL = new Uint8Array(W * H).fill(255), FS = [];
+    const sg = topts.sigma || 0, pad = Math.ceil(sg * 3) + 2;
+    for (let h = 0; h < order.length; h++) {
+      let x0 = W, y0 = H, x1 = -1, y1 = -1;
+      for (let y = 0; y < H; y++) { const row = y * W; for (let x = 0; x < W; x++) { const v = rm[row + x]; if (v !== 255 && v >= h) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } } }
+      if (x1 < 0) { FS.push(null); continue; }
+      x0 = Math.max(0, x0 - 3); y0 = Math.max(0, y0 - 3); x1 = Math.min(W - 1, x1 + 3); y1 = Math.min(H - 1, y1 + 3);
+      const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+      const fld = !precise ? null : bwThr ? bwField(rm, x0, y0, cw, ch, W, R0, G0, B0, A0, bwThr) : edgeField(rm, h, x0, y0, cw, ch, W, H, R0, G0, B0, A0, palR, BG, rad);
+      const PW = cw + 2 * pad, PH = ch + 2 * pad, src = new Float32Array(PW * PH);
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { const j = (y + y0) * W + x + x0; src[(y + pad) * PW + x + pad] = fld ? fld[y * cw + x] : (rm[j] !== 255 && rm[j] >= h ? 1 : 0); }
+      const F = sg > 0.05 ? gaussField(src, PW, PH, sg) : src;
+      const Q = new Uint8Array(PW * PH);
+      for (let i = 0; i < Q.length; i++) { const v = F[i]; Q[i] = v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255); }
+      for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) if (F[(y + pad) * PW + x + pad] >= 0.5) NL[(y + y0) * W + x + x0] = h;
+      FS.push({ Q, x0, y0, PW, PH });
+    }
+    const fieldFor = h => {
+      const g = FS[h]; if (!g) return () => 0;
+      return (x, y) => { const xx = x - g.x0 + pad, yy = y - g.y0 + pad; return xx < 0 || yy < 0 || xx >= g.PW || yy >= g.PH ? 0 : g.Q[yy * g.PW + xx] / 255; };
+    };
+    const res = planarTrace(NL, W, H, order.length, topts, null, rad, null, fieldFor);
+    res.forEach((t, r) => {
+      if (!t.ops.length) return;
+      const pts = new Float32Array(t.pts.length);
+      for (let i = 0; i < t.pts.length; i += 2) { pts[i] = t.pts[i] / fx + ox; pts[i + 1] = t.pts[i + 1] / fx + oy; }
+      for (const o of t.ops) { if (o === 0) subpaths++; else if (o !== 3) nodes++; }
+      layers.push({ rgb: palR[r], ops: Uint8Array.from(t.ops), pts });
+    });
+    order.length = 0;   // gestapelte Schleife überspringen
+  }
   for (let r = 0; r < order.length; r++) {
     prog("Nachzeichnen: Farbe " + (r + 1) + " von " + order.length, 0.3 + 0.68 * (r / order.length));
     // Begrenzungsrahmen der Maske

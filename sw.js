@@ -1,7 +1,7 @@
 /* HKIMG Vektor-Converter – Offline-Cache. Version 2026-12-08c */
-const CACHE = "hkimg-vektor-20261208c";
+const CACHE = "hkimg-vektor-20261208d";
 const KI_CACHE = "hkimg-vektor-ki";
-const FILES = ["index.html", "app.js", "worker.js", "tracer.js", "ki.js", "decoders.js", "export.js", "presets.js", "house.js", "cmyk-lut.js", "fonts.css", "manifest.webmanifest",
+const FILES = ["index.html", "app.js", "worker.js", "tracer.js", "ki.js", "decoders.js", "export.js", "presets.js", "house.js", "planar.js", "cmyk-lut.js", "fonts.css", "manifest.webmanifest",
   "vendor/utif.mjs", "vendor/jpx.mjs", "vendor/jxl.mjs", "vendor/jxl_dec.wasm", "vendor/jszip.min.js",
   "icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png", "favicon-64.png"];
 

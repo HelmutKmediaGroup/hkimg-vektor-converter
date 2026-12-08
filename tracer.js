@@ -29,7 +29,7 @@ function cleanMask(m, W, H, minArea) {
 }
 
 /* ---------- 2. Weichzeichnen (echter Gauß, getrennt) ---------- */
-function gaussField(src, W, H, sigma) {
+export function gaussField(src, W, H, sigma) {
   const r = Math.max(1, Math.ceil(sigma * 3)), k = new Float32Array(2 * r + 1);
   let s = 0; for (let i = -r; i <= r; i++) { k[i + r] = Math.exp(-(i * i) / (2 * sigma * sigma)); s += k[i + r]; }
   for (let i = 0; i < k.length; i++) k[i] /= s;
@@ -290,9 +290,10 @@ function fitEllipse(P, maxDevFrac, maxDevAbs) {
   return unit.map(bz => bz.map(([u, w]) => [cx + ra * u * ct - rb * w * st, cy + ra * u * st + rb * w * ct]));
 }
 
-export function fitLoop(arr, o, ops, pts) {
+export function fitLoop(arr, o, ops, pts) { return emitBez(fitLoopBez(arr, o), o, ops, pts); }
+export function fitLoopBez(arr, o) {
   let P = resample(arr, 1);
-  const n = P.length; if (n < 4) return 0;
+  const n = P.length; if (n < 4) return [];
   const at = i => P[((i % n) + n) % n];
   // Ecken auf leicht geglätteter Kontur suchen; Fenster k muss die Glättungsbreite überdecken
   const cs = o.precise ? Math.max(0.6, Math.min(o.smooth * 0.6, o.cornerSmooth || 1e9)) : 0;
@@ -400,8 +401,12 @@ export function fitLoop(arr, o, ops, pts) {
       }
     } else for (const sg of segs) for (const b of sg.bs) out.push(b);
   }
+  return out;
+}
+// Kurvenliste als Pfad ausgeben (M … Z); closed=false lässt den Pfad offen (für zusammengesetzte Flächen)
+export function emitBez(out, o, ops, pts, closed = true, move = true) {
   if (!out.length) return 0;
-  ops.push(0); pts.push(out[0][0][0], out[0][0][1]);
+  if (move) { ops.push(0); pts.push(out[0][0][0], out[0][0][1]); }
   let nodes = 0;
   for (const b of out) {
     // fast gerade → Linie
@@ -411,8 +416,67 @@ export function fitLoop(arr, o, ops, pts) {
     else { ops.push(2); pts.push(b[1][0], b[1][1], b[2][0], b[2][1], b[3][0], b[3][1]); }
     nodes++;
   }
-  ops.push(3);
+  if (closed) ops.push(3);
   return nodes;
+}
+
+// Offenes Kantenstück mit festen Endpunkten (gemeinsame Kante zweier Farbflächen)
+export function fitOpenBez(arr, o) {
+  const P0 = []; for (let i = 0; i < arr.length; i += 2) P0.push([arr[i], arr[i + 1]]);
+  if (P0.length < 2) return [];
+  // gleichmäßig neu abtasten, Endpunkte exakt behalten
+  const P = [P0[0]]; let carry = 0;
+  for (let i = 0; i + 1 < P0.length; i++) {
+    const a = P0[i], b = P0[i + 1], L = len(sub(b, a)); let t = 1 - carry;
+    while (t < L) { P.push([a[0] + (b[0] - a[0]) * t / L, a[1] + (b[1] - a[1]) * t / L]); t += 1; }
+    carry = L - (t - 1);
+  }
+  const last = P0[P0.length - 1];
+  if (len(sub(P[P.length - 1], last)) < 0.4 && P.length > 1) P[P.length - 1] = last; else P.push(last);
+  const n = P.length;
+  const lineSeg = (A, B) => Object.assign([A, A, B, B], { line: true });
+  if (n < 4) return [lineSeg(P[0], P[n - 1])];
+  const cs = o.precise ? Math.max(0.6, Math.min(o.smooth * 0.6, o.cornerSmooth || 1e9)) : 0;
+  const k = Math.max(2, Math.min(Math.max(o.k, Math.ceil(2 * cs)), Math.floor(n / 4)));
+  const PS = o.precise ? smoothRun(P, cs, false) : P;
+  const turn = (i, kk) => { if (i - kk < 0 || i + kk > n - 1) return 0; const a = norm(sub(PS[i], PS[i - kk])), b = norm(sub(PS[i + kk], PS[i])); return Math.acos(Math.max(-1, Math.min(1, dot(a, b)))); };
+  const ang = new Float32Array(n); for (let i = 0; i < n; i++) ang[i] = turn(i, k);
+  const corners = [];
+  for (let i = k; i <= n - 1 - k; i++) {
+    if (ang[i] < o.corner) continue;
+    let isMax = true;
+    for (let j = -k; j <= k && isMax; j++) { if (!j) continue; const q = ang[i + j] || 0; if (q > ang[i] || (q === ang[i] && j < 0)) isMax = false; }
+    if (!isMax) continue;
+    if (o.precise && i - 2 * k >= 0 && i + 2 * k <= n - 1 && ang[i] < 1.3 && turn(i, 2 * k) > 1.8 * ang[i]) continue;
+    corners.push(i);
+  }
+  const idx = [0, ...corners, n - 1];
+  const cp = idx.map((i, c) => {
+    if (c === 0 || c === idx.length - 1) return P[i];
+    const gp = i - idx[c - 1], gn = idx[c + 1] - i;
+    const ja = Math.max(2, Math.min(3 * k, Math.floor(gp / 2))), jb = Math.max(2, Math.min(3 * k, Math.floor(gn / 2)));
+    const A = [], B = []; for (let j = Math.min(k, Math.ceil(ja / 3)); j <= ja; j++) A.push(P[i - j]); for (let j = Math.min(k, Math.ceil(jb / 3)); j <= jb; j++) B.push(P[i + j]);
+    const X = A.length > 1 && B.length > 1 ? intersect(lineFit(A), lineFit(B)) : null;
+    return X && len(sub(X, P[i])) < Math.min(2.5 * k, 0.45 * Math.min(gp, gn)) ? X : P[i];
+  });
+  const err2 = o.tol * o.tol, out = [];
+  for (let c = 0; c + 1 < idx.length; c++) {
+    let Q = [cp[c]]; for (let i = idx[c] + 1; i < idx[c + 1]; i++) Q.push(P[i]); Q.push(cp[c + 1]);
+    Q = smoothRun(Q, o.smooth, false);
+    const a = Q[0], b = Q[Q.length - 1], ch = sub(b, a), L = len(ch) || 1, nx = -ch[1] / L, ny = ch[0] / L;
+    let md = 0; for (const q of Q) md = Math.max(md, Math.abs((q[0] - a[0]) * nx + (q[1] - a[1]) * ny));
+    if (Q.length < 4 || (o.precise && md <= o.lineTol)) { out.push(lineSeg(a, b)); continue; }
+    if (o.precise) { const arc = fitArc(Q, o.arcTol); if (arc) { arc[0][0] = a; arc[arc.length - 1][3] = b; for (const z of arc) out.push(z); continue; } }
+    const m = Math.min(Q.length - 1, k);
+    const t1 = norm(sub(Q[m], Q[0])), t2 = norm(sub(Q[Q.length - 1 - m], Q[Q.length - 1]));
+    const bs = []; fitCubic(Q, t1, t2, err2, bs);
+    for (const z of bs) out.push(z);
+  }
+  return out;
+}
+// Optionen wie traceMask (für die angrenzende Zerlegung)
+export function fitOptions(opts, thick) {
+  return { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.precise ? Math.min(opts.smoothPts ?? 2, Math.max(0.8, 0.2 * thick)) : (opts.smoothPts ?? 2), precise: !!opts.precise, cornerSmooth: opts.cornerSmooth, mergeLen: opts.mergeLen || 0, arcTol: opts.arcTol || 1, ellFrac: opts.ellFrac || 0.04, lineTol: opts.lineTol || 0.6, snapTan: opts.snapTan || 0.02, snapMin: opts.snapMin || 8 };
 }
 
 /* ---------- Haupteinstieg ---------- */
