@@ -200,14 +200,105 @@ function smoothRun(P, sigma, closed) {
   return out;
 }
 
+
+/* ---------- Geometrische Grundformen: Kreisbogen und Ellipse ---------- */
+// Bogen (Mittelpunkt c, Radius R) von Winkel a0 um sweep als Bézierkurven (je max. 90°)
+function arcBez(c, R, a0, sweep) {
+  const n = Math.max(1, Math.ceil(Math.abs(sweep) / (Math.PI / 2) - 1e-6)), da = sweep / n, kk = 4 / 3 * Math.tan(da / 4), out = [];
+  for (let i = 0; i < n; i++) {
+    const t0 = a0 + i * da, t1 = t0 + da, c0 = Math.cos(t0), s0 = Math.sin(t0), c1 = Math.cos(t1), s1 = Math.sin(t1);
+    out.push([[c[0] + R * c0, c[1] + R * s0], [c[0] + R * (c0 - kk * s0), c[1] + R * (s0 + kk * c0)], [c[0] + R * (c1 + kk * s1), c[1] + R * (s1 - kk * c1)], [c[0] + R * c1, c[1] + R * s1]]);
+  }
+  return out;
+}
+// Kreisbogen durch beide Endpunkte A, B: Mittelpunkt liegt auf der Mittelsenkrechten (1 Unbekannte)
+function fitArc(Q, maxDev) {
+  const A = Q[0], B = Q[Q.length - 1], m = [(A[0] + B[0]) / 2, (A[1] + B[1]) / 2], ch = sub(B, A), L = len(ch);
+  if (L < 1e-6 || Q.length < 6) return null;
+  const nrm = [-ch[1] / L, ch[0] / L];
+  let num = 0, den = 0;
+  for (let i = 1; i < Q.length - 1; i++) {
+    const p = Q[i], d = sub(A, p), g = 2 * dot(d, nrm), h = dot(A, A) - dot(p, p) - 2 * dot(d, m);
+    num += g * h; den += g * g;
+  }
+  if (den < 1e-9) return null;
+  const sc = num / den, c = [m[0] + sc * nrm[0], m[1] + sc * nrm[1]], R = len(sub(A, c));
+  if (R > 40 * L) return null;     // fast gerade → Linie/Kurve übernimmt
+  let dev = 0; for (const p of Q) dev = Math.max(dev, Math.abs(len(sub(p, c)) - R));
+  if (dev > maxDev) return null;
+  const a0 = Math.atan2(A[1] - c[1], A[0] - c[0]), a1 = Math.atan2(B[1] - c[1], B[0] - c[0]);
+  const M = Q[Q.length >> 1], am = Math.atan2(M[1] - c[1], M[0] - c[0]);
+  // Drehrichtung aus dem Mittelpunkt der Punktfolge
+  const norm2 = a => { while (a <= -Math.PI) a += 2 * Math.PI; while (a > Math.PI) a -= 2 * Math.PI; return a; };
+  let sw = norm2(a1 - a0); const smid = norm2(am - a0);
+  if (sw > 0 && !(smid > 0 && smid < sw)) sw -= 2 * Math.PI; else if (sw < 0 && !(smid < 0 && smid > sw)) sw += 2 * Math.PI;
+  if (Math.abs(sw) < 0.35) return null; // unter 20° bringt ein Bogen nichts
+  // Bogenlänge muss zur Länge der Kontur passen (sonst falsche Drehrichtung oder kein Bogen)
+  let pl = 0; for (let i = 1; i < Q.length; i++) pl += len(sub(Q[i], Q[i - 1]));
+  if (Math.abs(R * Math.abs(sw) - pl) > 0.12 * pl + 1) return null;
+  return arcBez(c, R, a0, sw);
+}
+// Ellipse (Fitzgibbon, direkte Methode) für geschlossene Konturen ohne Ecken
+function fitEllipse(P, maxDevFrac, maxDevAbs) {
+  const n = P.length; if (n < 12) return null;
+  let mx = 0, my = 0; for (const p of P) { mx += p[0]; my += p[1]; } mx /= n; my /= n;
+  let sc = 0; for (const p of P) sc += Math.hypot(p[0] - mx, p[1] - my); sc = sc / n || 1;
+  const S = Array.from({ length: 6 }, () => new Float64Array(6));
+  for (const p of P) {
+    const x = (p[0] - mx) / sc, y = (p[1] - my) / sc, d = [x * x, x * y, y * y, x, y, 1];
+    for (let i = 0; i < 6; i++) for (let j = 0; j < 6; j++) S[i][j] += d[i] * d[j];
+  }
+  const S1 = [0, 1, 2].map(i => [0, 1, 2].map(j => S[i][j])), S2 = [0, 1, 2].map(i => [3, 4, 5].map(j => S[i][j])), S3 = [3, 4, 5].map(i => [3, 4, 5].map(j => S[i][j]));
+  const inv3 = m => { const [a, b, c] = m[0], [d, e, f] = m[1], [g, h, k] = m[2]; const A = e * k - f * h, B = -(d * k - f * g), C = d * h - e * g, det = a * A + b * B + c * C; if (Math.abs(det) < 1e-12) return null;
+    return [[A / det, -(b * k - c * h) / det, (b * f - c * e) / det], [B / det, (a * k - c * g) / det, -(a * f - c * d) / det], [C / det, -(a * h - b * g) / det, (a * e - b * d) / det]]; };
+  const mm = (a, b) => a.map((r, i) => [0, 1, 2].map(j => r[0] * b[0][j] + r[1] * b[1][j] + r[2] * b[2][j]));
+  const tr = a => [0, 1, 2].map(i => [0, 1, 2].map(j => a[j][i]));
+  const S3i = inv3(S3); if (!S3i) return null;
+  const T = mm(S3i, tr(S2)).map(r => r.map(v => -v));
+  const Mx = S1.map((r, i) => r.map((v, j) => v + (S2[i][0] * T[0][j] + S2[i][1] * T[1][j] + S2[i][2] * T[2][j])));
+  const M = [[Mx[2][0] / 2, Mx[2][1] / 2, Mx[2][2] / 2], [-Mx[1][0], -Mx[1][1], -Mx[1][2]], [Mx[0][0] / 2, Mx[0][1] / 2, Mx[0][2] / 2]];
+  // Eigenvektoren per inverser Iteration mit verschiedenen Verschiebungen; Bedingung 4ac − b² > 0
+  let best = null;
+  for (const shift of [0, 1e-3, -1e-3, 1, -1, 10, -10, 100, -100, 1e4]) {
+    const Ms = M.map((r, i) => r.map((v, j) => v - (i === j ? shift : 0))), Mi = inv3(Ms); if (!Mi) continue;
+    let v = [1, 0.3, 0.7];
+    for (let it = 0; it < 60; it++) { const w = [0, 1, 2].map(i => Mi[i][0] * v[0] + Mi[i][1] * v[1] + Mi[i][2] * v[2]); const l = Math.hypot(...w) || 1; v = w.map(x => x / l); }
+    if (4 * v[0] * v[2] - v[1] * v[1] > 0) { best = v; break; }
+  }
+  if (!best) return null;
+  const [a, b, c] = best, [d, e, f] = [0, 1, 2].map(i => T[i][0] * a + T[i][1] * b + T[i][2] * c);
+  // Mittelpunkt, Achsen, Drehung
+  const den = b * b - 4 * a * c; if (Math.abs(den) < 1e-12) return null;
+  const x0 = (2 * c * d - b * e) / den, y0 = (2 * a * e - b * d) / den;
+  const F0 = a * x0 * x0 + b * x0 * y0 + c * y0 * y0 + d * x0 + e * y0 + f;
+  const th = 0.5 * Math.atan2(b, a - c), ct = Math.cos(th), st = Math.sin(th);
+  const ap = a * ct * ct + b * ct * st + c * st * st, cp = a * st * st - b * ct * st + c * ct * ct;
+  if (-F0 / ap <= 0 || -F0 / cp <= 0) return null;
+  const ra = Math.sqrt(-F0 / ap) * sc, rb = Math.sqrt(-F0 / cp) * sc, cx = x0 * sc + mx, cy = y0 * sc + my;
+  if (Math.max(ra, rb) > 6 * Math.min(ra, rb)) return null;
+  // Abweichung der Kontur von der Ellipse
+  let dev = 0;
+  for (const p of P) {
+    const dx = p[0] - cx, dy = p[1] - cy, u = (dx * ct + dy * st) / ra, w = (-dx * st + dy * ct) / rb, rho = Math.hypot(u, w);
+    dev = Math.max(dev, Math.abs(rho - 1) * Math.min(ra, rb));
+  }
+  if (dev > Math.max(maxDevAbs, maxDevFrac * Math.min(ra, rb))) return null;
+  // Ellipse als Einheitskreis, gestreckt und gedreht; Startpunkt nahe dem ersten Konturpunkt, Umlaufsinn wie die Kontur
+  let area = 0; for (let i = 0; i < n; i++) { const p = P[i], q = P[(i + 1) % n]; area += p[0] * q[1] - q[0] * p[1]; }
+  const p0 = P[0], u0 = Math.atan2((-(p0[0] - cx) * st + (p0[1] - cy) * ct) / rb, ((p0[0] - cx) * ct + (p0[1] - cy) * st) / ra);
+  const unit = arcBez([0, 0], 1, u0, area > 0 ? 2 * Math.PI : -2 * Math.PI);
+  return unit.map(bz => bz.map(([u, w]) => [cx + ra * u * ct - rb * w * st, cy + ra * u * st + rb * w * ct]));
+}
+
 export function fitLoop(arr, o, ops, pts) {
   let P = resample(arr, 1);
   const n = P.length; if (n < 4) return 0;
   const at = i => P[((i % n) + n) % n];
-  const k = Math.max(2, Math.min(o.k, Math.floor(n / 6)));
+  // Ecken auf leicht geglätteter Kontur suchen; Fenster k muss die Glättungsbreite überdecken
+  const cs = o.precise ? Math.max(0.6, Math.min(o.smooth * 0.6, o.cornerSmooth || 1e9)) : 0;
+  const k = Math.max(2, Math.min(Math.max(o.k, Math.ceil(2 * cs)), Math.floor(n / 6)));
   // Richtungswechsel über k und über 2k Punkte
-  // Ecken auf leicht geglätteter Kontur suchen (Rauschen erzeugt sonst Scheinecken)
-  const PS = o.precise ? smoothRun(P, Math.max(0.6, o.smooth * 0.6), true) : P;
+  const PS = o.precise ? smoothRun(P, cs, true) : P;
   const as = i => PS[((i % n) + n) % n];
   const turn = (i, kk) => { const a = norm(sub(as(i), as(i - kk))), b = norm(sub(as(i + kk), as(i))); return Math.acos(Math.max(-1, Math.min(1, dot(a, b)))); };
   const ang = new Float32Array(n);
@@ -225,7 +316,9 @@ export function fitLoop(arr, o, ops, pts) {
     }
   }
   const err2 = o.tol * o.tol, out = [];
-  if (!corners.length) {
+  const ell = !corners.length && o.precise ? fitEllipse(smoothRun(P, o.smooth, true), o.ellFrac, o.arcTol) : null;
+  if (ell) { for (const b of ell) out.push(b); }
+  else if (!corners.length) {
     // geschlossene glatte Kurve: am Punkt größter Krümmung beginnen
     let s = 0; for (let i = 1; i < n; i++) if (ang[i] > ang[s]) s = i;
     const S = smoothRun(P, o.smooth, true);
@@ -235,21 +328,52 @@ export function fitLoop(arr, o, ops, pts) {
     for (const b of out) b.line = false;
   } else {
     // Ecke schärfen: Schnittpunkt der Geraden davor und danach
-    const cp = corners.map(i => {
-      const A = [], B = []; for (let j = k; j <= 3 * k; j++) { A.push(at(i - j)); B.push(at(i + j)); }
-      const X = intersect(lineFit(A), lineFit(B));
-      return X && len(sub(X, at(i))) < 2.5 * k ? X : at(i);
+    // Zwei dicht aufeinanderfolgende Ecken mit gleicher Drehrichtung (verschmierte Innenecke bei kleiner Vorlage)
+    // zu einer Ecke zusammenlegen: Schnitt der Schenkel davor und danach
+    const cross2 = i => { const a = sub(as(i), as(i - k)), b = sub(as(i + k), as(i)); return a[0] * b[1] - a[1] * b[0]; };
+    let cpFixed = new Map();
+    if (o.precise && o.mergeLen && corners.length > 2) {
+      for (let c = 0; c < corners.length; c++) {
+        const i0 = corners[c], i1 = corners[(c + 1) % corners.length], gap = ((i1 - i0) % n + n) % n;
+        // gleiche Drehrichtung: bis mergeLen; S-förmiger Haken (entgegengesetzt): nur sehr kurz
+        if (gap < 2 || gap > (Math.sign(cross2(i0)) === Math.sign(cross2(i1)) ? o.mergeLen : o.mergeLen * 0.45)) continue;
+        const A = [], B = []; for (let j = k; j <= 3 * k; j++) { A.push(at(i0 - j)); B.push(at(i1 + j)); }
+        // Strichende (Umkehr um fast 180°) nie zu einer Spitze zusammenlegen
+        const dA = norm(sub(at(i0 - k), at(i0 - 3 * k))), dB = norm(sub(at(i1 + 3 * k), at(i1 + k)));
+        if (Math.acos(Math.max(-1, Math.min(1, dot(dA, dB)))) > 2.0) continue;
+        const X = intersect(lineFit(A), lineFit(B));
+        if (!X || len(sub(X, at(i0 + (gap >> 1)))) > 0.35 * o.mergeLen) continue;
+        const mid = (i0 + (gap >> 1)) % n;
+        corners.splice(c, 1, mid); corners.splice(corners.indexOf(i1), 1);
+        // Punkte des Hakens gehören zu keinem der beiden Nachbarstücke
+        cpFixed.set(mid, { X, before: gap >> 1, after: gap - (gap >> 1) }); corners.sort((a, b) => a - b); c = -1;
+        if (corners.length <= 2) break;
+      }
+    }
+    const nc0 = corners.length;
+    const cp = corners.map((i, c) => {
+      if (cpFixed.has(i)) return cpFixed.get(i).X;
+      // Schenkel nicht über die Nachbarecke hinaus messen (sonst Spitzen an kurzen Strichenden)
+      const gp = nc0 > 1 ? ((i - corners[(c - 1 + nc0) % nc0]) % n + n) % n || n : n, gn = nc0 > 1 ? ((corners[(c + 1) % nc0] - i) % n + n) % n || n : n;
+      const ja = Math.max(2, Math.min(3 * k, Math.floor(gp / 2))), jb = Math.max(2, Math.min(3 * k, Math.floor(gn / 2)));
+      const A = [], B = []; for (let j = Math.min(k, Math.ceil(ja / 3)); j <= ja; j++) A.push(at(i - j)); for (let j = Math.min(k, Math.ceil(jb / 3)); j <= jb; j++) B.push(at(i + j));
+      const X = A.length > 1 && B.length > 1 ? intersect(lineFit(A), lineFit(B)) : null;
+      return X && len(sub(X, at(i))) < Math.min(2.5 * k, 0.45 * Math.min(gp, gn)) ? X : at(i);
     });
     const segs = [];
     for (let c = 0; c < corners.length; c++) {
       const i0 = corners[c], i1 = c + 1 < corners.length ? corners[c + 1] : corners[0] + n;
-      let Q = [cp[c]]; for (let i = i0 + 1; i < i1; i++) Q.push(at(i)); Q.push(cp[(c + 1) % corners.length]);
+      const sk0 = cpFixed.has(corners[c]) ? cpFixed.get(corners[c]).after + k : 0, sk1 = cpFixed.has(corners[(c + 1) % corners.length]) ? cpFixed.get(corners[(c + 1) % corners.length]).before + k : 0;
+      let Q = [cp[c]]; for (let i = i0 + 1 + sk0; i < i1 - sk1; i++) Q.push(at(i)); Q.push(cp[(c + 1) % corners.length]);
       Q = smoothRun(Q, o.smooth, false);
       // Gerade? (alle Punkte nah an der Sehne)
       if (o.precise) {
         const a = Q[0], b = Q[Q.length - 1], ch = sub(b, a), L = len(ch) || 1, nx = -ch[1] / L, ny = ch[0] / L;
         let md = 0; for (const q of Q) md = Math.max(md, Math.abs((q[0] - a[0]) * nx + (q[1] - a[1]) * ny));
         if (L > 2 && md <= o.lineTol) { segs.push({ c, line: true }); continue; }
+        // Kreisbogen zwischen den Ecken?
+        const arc = fitArc(Q, o.arcTol);
+        if (arc) { segs.push({ c, line: false, bs: arc }); continue; }
       }
       const m = Math.min(Q.length - 1, k);
       const t1 = norm(sub(Q[m], Q[0])), t2 = norm(sub(Q[Q.length - 1 - m], Q[Q.length - 1]));
@@ -306,7 +430,11 @@ export function traceMask(mask, W, H, opts, field) {
   }
   const F = opts.sigma > 0.05 ? gaussField(src, PW, PH, opts.sigma) : src;
   const loops = contours(F, PW, PH);
-  const ops = [], pts = [], o = { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.smoothPts ?? 2, precise: !!opts.precise, lineTol: opts.lineTol || 0.6, snapTan: opts.snapTan || 0.02, snapMin: opts.snapMin || 8 };
+  // Glättung höchstens ein Fünftel der mittleren Strichstärke dieser Ebene (sonst werden Strichenden spitz)
+  let ar = 0, bd = 0;
+  for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) { const i = y * W + x; if (!mask[i]) continue; ar++; if (!mask[i - 1] || !mask[i + 1] || !mask[i - W] || !mask[i + W]) bd++; }
+  const thick = bd ? 2 * ar / bd : 1e9;
+  const ops = [], pts = [], o = { corner: opts.corner * Math.PI / 180, tol: opts.tol, k: opts.k || 3, smooth: opts.precise ? Math.min(opts.smoothPts ?? 2, Math.max(0.8, 0.2 * thick)) : (opts.smoothPts ?? 2), precise: !!opts.precise, cornerSmooth: opts.cornerSmooth, mergeLen: opts.mergeLen || 0, arcTol: opts.arcTol || 1, ellFrac: opts.ellFrac || 0.04, lineTol: opts.lineTol || 0.6, snapTan: opts.snapTan || 0.02, snapMin: opts.snapMin || 8 };
   for (const L of loops) {
     // Fläche der Kontur (Krümel aus dem Weichzeichnen verwerfen)
     let a = 0; for (let i = 0, n = L.length / 2; i < n; i++) { const j = (i + 1) % n; a += L[2 * i] * L[2 * j + 1] - L[2 * j] * L[2 * i + 1]; }

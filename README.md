@@ -3,8 +3,9 @@
 Rastergrafiken in Vektordateien umwandeln, direkt im Gerät, auch ohne Internet.
 
 - **Eingabe:** PNG, JPEG, JPEG 2000, JPEG XL, JPS, MPO, AVIF, BMP, TIFF, Targa, PBM/PGM/PPM (bis 300 MB je Datei, mehrere gleichzeitig)
-- **Ausgabe:** EPS, AI (PDF-kompatibel), SVG, PDF, auf Wunsch alle als ZIP
+- **Ausgabe:** EPS (mit TIFF-Vorschaubild), AI (PDF-kompatibel), SVG, PDF, EMF für Word/PowerPoint/Excel, auf Wunsch alle als ZIP
 - **Farbraum:** RGB oder CMYK (FOGRA39), Schwarz und Grau nur in K
+- **Hausfarben:** HEX, RGB oder CMYK aus dem Styleguide eintragen; CMYK-Werte landen unverändert in EPS, PDF und AI
 - **Vorgaben wie im Illustrator-Bildnachzeichner:** Hohe/Niedrige Farbtreue, 3/6/12 Farben, Graustufen, Schwarz-Weiß-Logo, Skizzengrafik, Silhouetten, Strichgrafik, Technische Zeichnung
 - **Hintergrund:** automatisch entfernen oder KI-Freistellung im Gerät (kein externer Dienst)
 

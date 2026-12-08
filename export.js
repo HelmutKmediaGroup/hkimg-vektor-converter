@@ -5,10 +5,11 @@
 import { LUT_N, LUT_B64, GRAY_K } from "./cmyk-lut.js";
 
 export const FORMATS = {
-  svg: { label: "SVG", ext: "svg", mime: "image/svg+xml" },
+  svg: { label: "SVG", ext: "svg", mime: "image/svg+xml", rgbOnly: true },
   pdf: { label: "PDF", ext: "pdf", mime: "application/pdf" },
   ai:  { label: "AI (Illustrator)", ext: "ai", mime: "application/postscript" },
-  eps: { label: "EPS", ext: "eps", mime: "application/postscript" }
+  eps: { label: "EPS", ext: "eps", mime: "application/postscript" },
+  emf: { label: "EMF", ext: "emf", mime: "image/emf", rgbOnly: true }
 };
 
 const r2 = v => Math.round(v * 100) / 100;
@@ -74,9 +75,11 @@ function psPath(L, h, ops3, sepLimit) {
   return out + line + "\n";
 }
 
-function colorOp(rgb, cmyk, pdf) {
-  if (cmyk) { const c = rgbToCmyk(rgb).map(v => num(v / 100)).join(" "); return c + (pdf ? " k" : " k"); }
-  return rgb.map(v => num(v / 255)).join(" ") + (pdf ? " rg" : " rg");
+// Hausfarbe mit festem CMYK-Wert wird 1:1 übernommen, sonst Umrechnung nach FOGRA39
+export const layerCmyk = L => L.cmyk ? L.cmyk : rgbToCmyk(L.rgb);
+function colorOp(L, cmyk, pdf) {
+  if (cmyk) return layerCmyk(L).map(v => num(v / 100)).join(" ") + " k";
+  return L.rgb.map(v => num(v / 255)).join(" ") + " rg";
 }
 
 /* ---------- PDF / AI ---------- */
@@ -99,7 +102,7 @@ export async function toPDF(model, title, cmyk, forAI) {
   const { w, h } = model, enc = new TextEncoder();
   let content = "q\n";
   model.layers.forEach((L, i) => {
-    content += `% Farbe ${i + 1}\n${colorOp(L.rgb, cmyk, true)}\n` + psPath(L, h, ["m", "l", "c", "h"], 250) + "f*\n";
+    content += `% Farbe ${i + 1}\n${colorOp(L, cmyk, true)}\n` + psPath(L, h, ["m", "l", "c", "h"], 250) + "f*\n";
   });
   content += "Q\n";
   const raw = enc.encode(content);
@@ -131,7 +134,7 @@ export async function toPDF(model, title, cmyk, forAI) {
 }
 
 /* ---------- EPS ---------- */
-export function toEPS(model, title, cmyk) {
+export async function toEPS(model, title, cmyk) {
   const { w, h } = model;
   const t = String(title).replace(/[^\x20-\x7e]/g, c => ({ "ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss" }[c] || "_")).replace(/[()\\]/g, "_");
   const d = new Date();
@@ -149,14 +152,147 @@ export function toEPS(model, title, cmyk) {
     "save HKIMGdict begin\n";
   const parts = [s];
   model.layers.forEach((L, i) => {
-    parts.push(`%Farbe ${i + 1}\n${colorOp(L.rgb, cmyk, false)}\nnewpath\n` + psPath(L, h, ["m", "l", "c", "h"], 200) + "f\n");
+    parts.push(`%Farbe ${i + 1}\n${colorOp(L, cmyk, false)}\nnewpath\n` + psPath(L, h, ["m", "l", "c", "h"], 200) + "f\n");
   });
   parts.push("end restore\nshowpage\n%%Trailer\n%%EOF\n");
-  return new Blob(parts, { type: FORMATS.eps.mime });
+  const ps = new Uint8Array(await new Blob(parts).arrayBuffer());
+  // Vorschaubild (TIFF) für Layout-Programme und Bildbetrachter: DOS-EPS-Kopf + PostScript + TIFF
+  let tiff = null;
+  try { tiff = previewTIFF(model, 1200); } catch (e) { tiff = null; }
+  if (!tiff) return new Blob([ps], { type: FORMATS.eps.mime });
+  const head = new DataView(new ArrayBuffer(30));
+  head.setUint32(0, 0xC6D3D0C5, true);           // Kennung C5 D0 D3 C6
+  head.setUint32(4, 30, true); head.setUint32(8, ps.length, true);
+  head.setUint32(12, 0, true); head.setUint32(16, 0, true);
+  head.setUint32(20, 30 + ps.length, true); head.setUint32(24, tiff.length, true);
+  head.setUint16(28, 0xFFFF, true);
+  return new Blob([head.buffer, ps, tiff], { type: FORMATS.eps.mime });
+}
+
+/* ---------- Rasterbild des Modells (für Vorschaubilder) ---------- */
+function rasterize(model, maxSide) {
+  const sc = Math.min(maxSide / Math.max(model.w, model.h), 4);
+  const W = Math.max(1, Math.round(model.w * sc)), H = Math.max(1, Math.round(model.h * sc));
+  const c = new OffscreenCanvas(W, H), g = c.getContext("2d");
+  g.fillStyle = "#fff"; g.fillRect(0, 0, W, H); g.scale(sc, sc);
+  for (const L of model.layers) {
+    const p = new Path2D(), { ops, pts } = L; let k = 0;
+    for (const o of ops) {
+      if (o === 0) { p.moveTo(pts[k], pts[k + 1]); k += 2; } else if (o === 1) { p.lineTo(pts[k], pts[k + 1]); k += 2; }
+      else if (o === 2) { p.bezierCurveTo(pts[k], pts[k + 1], pts[k + 2], pts[k + 3], pts[k + 4], pts[k + 5]); k += 6; } else p.closePath();
+    }
+    g.fillStyle = "rgb(" + L.rgb.join(",") + ")"; g.fill(p, "evenodd");
+  }
+  return { W, H, data: g.getImageData(0, 0, W, H).data };
+}
+
+// TIFF 6.0, 8-bit-Palette (Vektorgrafik hat wenige Farben), PackBits, ein Streifen
+function previewTIFF(model, maxSide) {
+  if (typeof OffscreenCanvas === "undefined") return null;
+  const { W, H, data } = rasterize(model, maxSide);
+  // Palette: die 256 häufigsten Farben, Rest (Kantenglättung) auf die nächste
+  const cnt = new Map();
+  for (let i = 0; i < W * H; i++) { const k = data[i * 4] << 16 | data[i * 4 + 1] << 8 | data[i * 4 + 2]; cnt.set(k, (cnt.get(k) || 0) + 1); }
+  const pal = [...cnt.entries()].sort((a, b) => b[1] - a[1]).slice(0, 256).map(e => e[0]);
+  const idx = new Map(pal.map((k, i) => [k, i]));
+  const near = k => { let b = 0, bd = Infinity; const r = k >> 16, g = k >> 8 & 255, bl = k & 255; for (let i = 0; i < pal.length; i++) { const p = pal[i], d = (r - (p >> 16)) ** 2 + (g - (p >> 8 & 255)) ** 2 + (bl - (p & 255)) ** 2; if (d < bd) { bd = d; b = i; } } idx.set(k, b); return b; };
+  const out = []; const row = new Uint8Array(W);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) { const i = (y * W + x) * 4, k = data[i] << 16 | data[i + 1] << 8 | data[i + 2]; const v = idx.get(k); row[x] = v === undefined ? near(k) : v; }
+    let i = 0;
+    while (i < W) {
+      let r = 1; while (i + r < W && r < 128 && row[i + r] === row[i]) r++;
+      if (r >= 3) { out.push(257 - r, row[i]); i += r; continue; }
+      let j = i, lit = 0;
+      while (j < W && lit < 128) { if (j + 2 < W && row[j] === row[j + 1] && row[j] === row[j + 2]) break; j++; lit++; }
+      out.push(lit - 1); for (let q = i; q < i + lit; q++) out.push(row[q]); i += lit;
+    }
+  }
+  const strip = Uint8Array.from(out);
+  const entries = [[256, 4, 1, W], [257, 4, 1, H], [258, 3, 1, 8], [259, 3, 1, 32773], [262, 3, 1, 3], [273, 4, 1, 0], [277, 3, 1, 1], [278, 4, 1, H], [279, 4, 1, strip.length], [282, 5, 1, 0], [283, 5, 1, 0], [284, 3, 1, 1], [296, 3, 1, 2], [320, 3, 768, 0]];
+  const ifdOff = 8, ifdLen = 2 + entries.length * 12 + 4, resOff = ifdOff + ifdLen, mapOff = resOff + 16, dataOff = mapOff + 1536;
+  const buf = new ArrayBuffer(dataOff + strip.length), v = new DataView(buf);
+  v.setUint8(0, 0x49); v.setUint8(1, 0x49); v.setUint16(2, 42, true); v.setUint32(4, ifdOff, true);
+  v.setUint16(ifdOff, entries.length, true);
+  const dpi = 72 * W / model.w;
+  entries.forEach(([tag, type, cnt, val], k) => {
+    const o = ifdOff + 2 + k * 12; v.setUint16(o, tag, true); v.setUint16(o + 2, type, true); v.setUint32(o + 4, cnt, true);
+    if (tag === 273) v.setUint32(o + 8, dataOff, true);
+    else if (tag === 282) v.setUint32(o + 8, resOff, true);
+    else if (tag === 283) v.setUint32(o + 8, resOff + 8, true);
+    else if (tag === 320) v.setUint32(o + 8, mapOff, true);
+    else if (type === 3) v.setUint16(o + 8, val, true); else v.setUint32(o + 8, val, true);
+  });
+  v.setUint32(ifdOff + 2 + entries.length * 12, 0, true);
+  v.setUint32(resOff, Math.round(dpi * 100), true); v.setUint32(resOff + 4, 100, true);
+  v.setUint32(resOff + 8, Math.round(dpi * 100), true); v.setUint32(resOff + 12, 100, true);
+  for (let i = 0; i < 256; i++) {
+    const p = pal[i] ?? 0xffffff;
+    v.setUint16(mapOff + i * 2, (p >> 16) * 257, true); v.setUint16(mapOff + 512 + i * 2, (p >> 8 & 255) * 257, true); v.setUint16(mapOff + 1024 + i * 2, (p & 255) * 257, true);
+  }
+  new Uint8Array(buf, dataOff).set(strip);
+  return new Uint8Array(buf);
+}
+
+/* ---------- EMF (Windows-Metadatei: Word, PowerPoint, Excel, Windows-Vorschau) ---------- */
+export function toEMF(model, title) {
+  const { w, h } = model, S = 20;                        // 1/20 pt als logische Einheit
+  const mmW = w * 25.4 / 72, mmH = h * 25.4 / 72;
+  const devMM = [320, 240], devPX = [1209, 907];          // Bezugsgerät 96 dpi
+  const pxW = Math.max(1, Math.round(mmW * devPX[0] / devMM[0])), pxH = Math.max(1, Math.round(mmH * devPX[1] / devMM[1]));
+  const recs = [];
+  const rec = (type, ints) => { const b = new DataView(new ArrayBuffer(8 + ints.length * 4)); b.setUint32(0, type, true); b.setUint32(4, 8 + ints.length * 4, true); ints.forEach((x, i) => b.setInt32(8 + i * 4, x, true)); recs.push(b.buffer); };
+  const P = (x, y) => [Math.round(x * S), Math.round(y * S)];
+  rec(17, [8]);                                           // SETMAPMODE MM_ANISOTROPIC
+  rec(9, [Math.round(w * S), Math.round(h * S)]);          // SETWINDOWEXTEX
+  rec(10, [0, 0]);                                        // SETWINDOWORGEX
+  rec(11, [pxW, pxH]);                                    // SETVIEWPORTEXTEX
+  rec(12, [0, 0]);                                        // SETVIEWPORTORGEX
+  rec(19, [1]);                                           // SETPOLYFILLMODE ALTERNATE (gerade/ungerade)
+  rec(37, [0x80000008]);                                  // SELECTOBJECT NULL_PEN
+  const BB = [0, 0, Math.round(w * S), Math.round(h * S)];
+  model.layers.forEach(L => {
+    const col = L.rgb[0] | (L.rgb[1] << 8) | (L.rgb[2] << 16);
+    rec(39, [1, 0, col, 0]);                              // CREATEBRUSHINDIRECT ih=1, BS_SOLID
+    rec(37, [1]);                                         // SELECTOBJECT
+    rec(59, []);                                          // BEGINPATH
+    const { ops, pts } = L; let k = 0, bz = [];
+    const flush = () => { if (bz.length) { rec(5, [...BB, bz.length / 2, ...bz]); bz = []; } };
+    for (const o of ops) {
+      if (o === 0) { flush(); rec(27, P(pts[k], pts[k + 1])); k += 2; }
+      else if (o === 1) { flush(); rec(54, P(pts[k], pts[k + 1])); k += 2; }
+      else if (o === 2) { bz.push(...P(pts[k], pts[k + 1]), ...P(pts[k + 2], pts[k + 3]), ...P(pts[k + 4], pts[k + 5])); k += 6; }
+      else { flush(); rec(61, []); }                     // CLOSEFIGURE
+    }
+    flush();
+    rec(60, []);                                          // ENDPATH
+    rec(62, BB);                                          // FILLPATH
+    rec(37, [0x80000005]);                                // SELECTOBJECT NULL_BRUSH (Pinsel freigeben)
+    rec(40, [1]);                                         // DELETEOBJECT
+  });
+  rec(14, [0, 16, 20]);                                   // EOF
+  // Kopf mit Beschreibung (UTF-16, doppelt nullterminiert)
+  const desc = "HKIMG Vektor-Converter\0" + String(title).slice(0, 60) + "\0\0";
+  const descBytes = new Uint8Array(desc.length * 2); for (let i = 0; i < desc.length; i++) { const c = desc.charCodeAt(i); descBytes[i * 2] = c & 255; descBytes[i * 2 + 1] = c >> 8; }
+  const headLen = 108, descOff = headLen, headTotal = headLen + ((descBytes.length + 3) & ~3);
+  const body = recs.reduce((a, b) => a + b.byteLength, 0), total = headTotal + body;
+  const hd = new DataView(new ArrayBuffer(headTotal));
+  const set = (o, v) => hd.setInt32(o, v, true);
+  set(0, 1); set(4, headTotal);
+  set(8, 0); set(12, 0); set(16, pxW - 1); set(20, pxH - 1);                       // Bounds (Gerätepixel)
+  set(24, 0); set(28, 0); set(32, Math.round(mmW * 100) - 1); set(36, Math.round(mmH * 100) - 1); // Frame in 0,01 mm
+  hd.setUint32(40, 0x464D4520, true); set(44, 0x10000); set(48, total); set(52, recs.length + 1);
+  hd.setUint16(56, 2, true); hd.setUint16(58, 0, true);                              // Handles, reserviert
+  set(60, desc.length); set(64, descOff); set(68, 0);
+  set(72, devPX[0]); set(76, devPX[1]); set(80, devMM[0]); set(84, devMM[1]);
+  set(88, 0); set(92, 0); set(96, 0); set(100, devMM[0] * 1000); set(104, devMM[1] * 1000);
+  new Uint8Array(hd.buffer, descOff).set(descBytes);
+  return new Blob([hd.buffer, ...recs], { type: FORMATS.emf.mime });
 }
 
 export async function render(model, fmt, title, cmyk) {
   if (fmt === "svg") return toSVG(model, title);
   if (fmt === "eps") return toEPS(model, title, cmyk);
+  if (fmt === "emf") return toEMF(model, title);
   return toPDF(model, title, cmyk, fmt === "ai");
 }

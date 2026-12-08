@@ -4,7 +4,7 @@ HKIMG Vektor-Converter – App (PWA) für Android, iPhone/iPad und Windows 10/11
 Was die App macht
    Rastergrafiken (PNG, JPEG, JPEG 2000, JPEG XL, JPS, MPO, AVIF, BMP, TIFF,
    Targa, PBM/PGM/PPM) werden geglättet und als echte Vektordatei gespeichert:
-   EPS, AI (PDF-kompatibel, öffnet direkt in Illustrator), SVG oder PDF.
+   EPS, AI (PDF-kompatibel, öffnet direkt in Illustrator), SVG, PDF oder EMF.
    Der Hintergrund ist immer transparent. Farbraum RGB oder CMYK (FOGRA39).
    Alles läuft direkt im Gerät. Es wird keine Datei hochgeladen.
 
@@ -38,7 +38,8 @@ Was die App macht
       Silhouetten, Strichgrafik, Technische Zeichnung
    3. Hintergrund: automatisch entfernen, überall entfernen, KI-Freistellung
       oder beibehalten
-   4. Dateiformat im Klappmenü wählen (EPS, AI, SVG, PDF) und RGB oder CMYK
+   4. Dateiformat im Klappmenü wählen (EPS, AI, SVG, PDF, EMF) und RGB oder CMYK.
+      Optional Hausfarben aus dem Styleguide eintragen (siehe Punkt 5).
    5. Einzeln herunterladen oder alle als ZIP
    Die Vorschau zeigt Original und Vektor nebeneinander (Regler ziehen),
    die reine Vektoransicht und die Pfadansicht (wie Strg+Y in Illustrator).
@@ -60,6 +61,19 @@ Was die App macht
    - Fotos werden als Farbflächen nachgebaut (Posterisierung). Viele Farben
      ergeben große Dateien.
    - Strichgrafik erzeugt gefüllte Konturen, keine Mittellinien.
+   - Hausfarben: Einträge wie  #C8102E,  0/100/80/0,  C100 M60 Y0 K20,
+     rgb(18,38,66)  oder mit Namen  Rot: 0/100/80/0 #C8102E.  Erkannte Farben
+     werden der nächsten Hausfarbe zugeordnet (bis ΔE 20), mit „Nur Hausfarben
+     verwenden“ immer. Ein eingetragener CMYK-Wert steht unverändert in EPS,
+     PDF und AI (keine Umrechnung). Die Liste bleibt im Gerät gespeichert.
+   - EPS enthält ein TIFF-Vorschaubild (für InDesign, QuarkXPress, Corel und
+     Bildbetrachter). Microsoft Office (Word, PowerPoint, Excel) kann EPS seit
+     2017 grundsätzlich nicht mehr einfügen. Für Office deshalb EMF oder SVG
+     wählen: beide bleiben dort gestochen scharf.
+   - Pixelige Vorlagen: blockig vergrößerte Bilder werden erkannt und auf ihre
+     echte Auflösung zurückgeführt. Gerade Kanten werden als Linien, Bögen,
+     Kreise und Ellipsen als exakte Formen ausgegeben. Unter ca. 300 Pixel
+     Breite fehlen dem Original Details, die keine Software zurückholen kann.
 
 6. Updates
    Neue Version einfach über die alten Dateien kopieren. Die App lädt das

@@ -120,6 +120,15 @@ function oklab(r, g, b, out, o) {
   out[o + 2] = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
 }
 function lin2srgb(v) { v = Math.max(0, Math.min(1, v)); return Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055)); }
+// CIELAB (D65) für Farbabstände in ΔE
+function cielab(r, g, b) {
+  const lin = v => { v /= 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  const R = lin(r), G = lin(g), B = lin(b);
+  const X = (0.4124 * R + 0.3576 * G + 0.1805 * B) / 0.95047, Y = 0.2126 * R + 0.7152 * G + 0.0722 * B, Z = (0.0193 * R + 0.1192 * G + 0.9505 * B) / 1.08883;
+  const f = t => t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+  const fx = f(X), fy = f(Y), fz = f(Z);
+  return [116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)];
+}
 function oklab2rgb(L, a, b) {
   const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
   const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
@@ -167,7 +176,7 @@ function detectBackground(R, G, B, A, W, H) {
   return [sr / n, sg / n, sb / n];
 }
 
-function removeBackground(R, G, B, A, W, H, bg, mode, tol) {
+function removeBackground(R, G, B, A, W, H, bg, mode, tol, leak = 0) {
   const N = W * H, T2 = tol * tol;
   const dist2 = i => (R[i] - bg[0]) ** 2 + (G[i] - bg[1]) ** 2 + (B[i] - bg[2]) ** 2;
   const gone = new Uint8Array(N);
@@ -182,6 +191,25 @@ function removeBackground(R, G, B, A, W, H, bg, mode, tol) {
       const i = st[--sp], x = i % W;
       if (x > 0) push(i - 1); if (x < W - 1) push(i + 1);
       if (i >= W) push(i - W); if (i < N - W) push(i + W);
+    }
+    // Zweiter Lauf: durch schmale, verrauschte Brücken (JPEG-Artefakte in engen Zwischenräumen)
+    // hindurch weitere Hintergrundflächen erreichen. Echte Innenflächen (Buchstabeninnenräume) liegen
+    // hinter einer durchgehenden Motivlinie und bleiben erhalten.
+    if (leak > 0) {
+      const L2 = (tol * 1.8) ** 2, used = new Uint8Array(N).fill(255), q = new Int32Array(N * 2); let qh = 0, qt = 0;
+      for (let i = 0; i < N; i++) if (gone[i]) { used[i] = 0; q[qt++] = i; }
+      while (qh < qt) {
+        const i = q[qh++ % (N * 2)], x = i % W, u = used[i];
+        const nb = [x > 0 ? i - 1 : -1, x < W - 1 ? i + 1 : -1, i >= W ? i - W : -1, i < N - W ? i + W : -1];
+        for (const j of nb) {
+          if (j < 0 || A[j] === 0) continue;
+          const d = dist2(j); let nu;
+          if (d < T2) nu = 0; else if (d < L2) nu = u + 1; else continue;
+          if (nu > leak || nu >= used[j]) continue;
+          used[j] = nu; if (nu === 0) gone[j] = 1;
+          q[qt++ % (N * 2)] = j;
+        }
+      }
     }
   }
   // Weiche Kante: Übergangspixel am Rand der entfernten Fläche anteilig transparent
@@ -251,9 +279,60 @@ function kmeans(samples, n, k, iters, grayOnly) {
 
 /* ---------- Hauptfunktion ---------- */
 
-async function vectorize(src, S, prog, cachedMask, onMask) {
+// Vergrößerte Pixelgrafik erkennen (jeder Bildpunkt als b×b-Block, z. B. „pixelig“ hochgezogen):
+// innerhalb der Blöcke kaum Helligkeitssprünge, an den Blockgrenzen viele.
+function detectBlocks(src) {
+  const { w, h, data } = src;
+  if (w < 48 || h < 48) return null;
+  const lum = i => 0.3 * data[i] + 0.59 * data[i + 1] + 0.11 * data[i + 2];
+  const profile = (horiz) => {
+    const n = horiz ? w : h, m = horiz ? h : w, D = new Float64Array(n - 1), step = Math.max(1, Math.floor(m / 400));
+    for (let a = 0; a < m; a += step) for (let x = 0; x < n - 1; x++) {
+      const i = horiz ? (a * w + x) * 4 : (x * w + a) * 4, j = horiz ? i + 4 : i + w * 4;
+      D[x] += Math.abs(lum(i) - lum(j));
+    }
+    return D;
+  };
+  const best = D => {
+    let tot = 0; for (const v of D) tot += v; if (tot <= 0) return null;
+    // Anteil der Sprünge, der genau auf Blockgrenzen liegt; größte Blockgröße mit fast allen Sprüngen gewinnt
+    let res = null;
+    for (let b = 2; b <= 24; b++) {
+      let bp = null;
+      for (let p = 0; p < b; p++) {
+        let sb = 0; for (let x = (p + b - 1) % b; x < D.length; x += b) sb += D[x];
+        const fr = sb / tot; if (!bp || fr > bp.fr) bp = { b, p, fr };
+      }
+      if (bp.fr > 0.82) res = bp;
+    }
+    return res;
+  };
+  const bx = best(profile(true)), by = best(profile(false));
+  if (!bx || !by || bx.b !== by.b) return null;
+  return { b: bx.b, px: bx.p, py: by.p };
+}
+function unblock(src, blk) {
+  const { b, px, py } = blk, w2 = Math.floor((src.w - px) / b), h2 = Math.floor((src.h - py) / b);
+  const out = new Uint8ClampedArray(w2 * h2 * 4), d = src.data;
+  // Blockmitte nehmen (Kanten des Blocks sind durch JPEG verschmiert)
+  const lo = Math.floor(b / 4), hi = Math.max(lo + 1, b - Math.floor(b / 4)), cnt = (hi - lo) * (hi - lo);
+  for (let y = 0; y < h2; y++) for (let x = 0; x < w2; x++) {
+    let r = 0, g = 0, bl = 0, a = 0;
+    for (let yy = lo; yy < hi; yy++) for (let xx = lo; xx < hi; xx++) {
+      const i = ((py + y * b + yy) * src.w + px + x * b + xx) * 4; r += d[i]; g += d[i + 1]; bl += d[i + 2]; a += d[i + 3];
+    }
+    const o = (y * w2 + x) * 4; out[o] = r / cnt; out[o + 1] = g / cnt; out[o + 2] = bl / cnt; out[o + 3] = a / cnt;
+  }
+  return { w: w2, h: h2, data: out };
+}
+
+async function vectorize(src0, S, prog, cachedMask, onMask) {
   const job = ++JOB;
   refinePalette.noise = 0;
+  // Blockig vergrößerte Vorlagen auf ihre echte Auflösung zurückführen, sonst entstehen Treppenstufen
+  const blk = S.motiv === "foto" ? null : detectBlocks(src0);
+  const src = blk ? unblock(src0, blk) : src0;
+  if (blk) prog("Pixelraster " + blk.b + " × " + blk.b + " erkannt", 0.04);
   const P = PRESETS[S.preset] || PRESETS.hoch;
   const motiv = S.motiv || "logo";
   const detail = (S.detail ?? 60) / 100;      // 0..1
@@ -290,13 +369,15 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     for (let i = 0; i < N; i++) if (al[i * 4] < A[i]) A[i] = al[i * 4];
   }
 
+  // Farben vor der Hintergrundentfernung (für die Kantenlage zum Hintergrund)
+  const Rp = R.slice(), Gp = G.slice(), Bp = B.slice(), Ap = A.slice();
   // Hintergrund
   let band = null, bgInfo = null;
   if (S.bg === "auto" || S.bg === "all") {
     const bg = detectBackground(R, G, B, A, W, H);
     if (bg) {
       const tol = motiv === "foto" ? 28 : 40;
-      band = removeBackground(R, G, B, A, W, H, bg, S.bg, tol);
+      band = removeBackground(R, G, B, A, W, H, bg, S.bg, tol, motiv === "foto" ? 0 : Math.max(1, Math.round(f * 0.8)));
       bgInfo = bg.map(Math.round);
     }
   }
@@ -453,6 +534,21 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
     // Flächenfarbe aus der ruhigen Flächenmitte (Median der Originalpixel), nahe Weiß/Schwarz/Grau einrasten
     prog("Farben werden genau bestimmt", 0.28);
     palette = refinePalette(labels, W, H, palette, R0, G0, B0, gray, motiv !== "foto");
+    // Fast gleiche Farben (JPEG-Rauschen, z. B. #000000 und #0A0A0A) zu einer zusammenführen
+    if (motiv !== "foto") {
+      const cnt = new Float64Array(palette.length); for (let i = 0; i < N; i++) if (labels[i] < palette.length) cnt[labels[i]]++;
+      const ok = palette.map(p => cielab(p[0], p[1], p[2]));
+      // Bei verrauschten Vorlagen (starkes JPEG) liegen Töne einer Fläche weiter auseinander
+      const nz = refinePalette.noise || 0, mergeDE = 3.5 + Math.min(12, Math.max(0, nz - 2) * 2);
+      const to = palette.map((_, c) => c);
+      const idx = palette.map((_, c) => c).sort((a, b) => cnt[b] - cnt[a]);
+      for (let a = 0; a < idx.length; a++) for (let b = a + 1; b < idx.length; b++) {
+        const A = idx[a], B = idx[b]; if (to[A] !== A || to[B] !== B || !cnt[B]) continue;
+        if (Math.hypot(ok[A][0] - ok[B][0], ok[A][1] - ok[B][1], ok[A][2] - ok[B][2]) < mergeDE) to[B] = A;
+      }
+      for (let i = 0; i < N; i++) if (labels[i] < palette.length) labels[i] = to[labels[i]];
+      if (to.some((t, c) => t !== c)) palette = refinePalette(labels, W, H, palette, R0, G0, B0, gray, true);
+    }
   } else {
     // Schwarz-Weiß-Vorgaben
     prog("Schwelle wird berechnet", 0.2);
@@ -506,12 +602,14 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
   const topts = precise ? {
     speck, precise: true,
     sigma: (S.fsig ?? (0.3 + 0.25 * noisy)) * f,
-    corner: 30 + 25 * (P.alphamax - 0.45) + 20 * sm01 + 15 * noisy,
+    corner: 30 + 25 * (P.alphamax - 0.45) + 20 * sm01 + 5 * noisy,
     tol: Math.max(0.35, f * (S.ftol ?? (0.12 + P.opttol * 0.8 + 0.12 * noisy))) * (0.7 + 0.6 * sm01),
     lineTol: Math.max(0.5, f * 0.3),
     snapTan: 0.026, snapMin: 6 * f,
     smoothPts: (S.fsm ?? (0.5 + 3 * noisy)) * (0.4 + 1.2 * sm01) * f + 0.6,
-    k: Math.max(3, Math.round(1.6 * Math.sqrt(f)))
+    k: Math.max(3, Math.round(1.6 * Math.sqrt(f)), Math.ceil(1.8 * f)),
+    cornerSmooth: 0.3 * f, mergeLen: f >= 1.8 ? Math.round(7 * f) : 0,
+    arcTol: Math.max(0.8, f * (0.35 + 0.35 * noisy)), ellFrac: 0.035 + 0.025 * noisy
   } : {
     speck,
     sigma: (0.75 + 0.6 * sm01) * (P.alphamax < 0.6 ? 0.8 : 1) * (P.kind === "bw" ? 0.6 + 0.4 * (1 - detail) : 1),
@@ -522,6 +620,7 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
   };
   const layers = [];
   let subpaths = 0, nodes = 0;
+  const fx = blk ? f / blk.b : f, ox = blk ? blk.px : 0, oy = blk ? blk.py : 0;
   for (let r = 0; r < order.length; r++) {
     prog("Nachzeichnen: Farbe " + (r + 1) + " von " + order.length, 0.3 + 0.68 * (r / order.length));
     // Begrenzungsrahmen der Maske
@@ -535,16 +634,16 @@ async function vectorize(src, S, prog, cachedMask, onMask) {
       const row = (y + y0) * W + x0, orow = y * cw;
       for (let x = 0; x < cw; x++) { const v = rankMap[row + x]; mk[orow + x] = v !== 255 && v >= r ? 1 : 0; }
     }
-    const field = !precise ? null : bwThr ? bwField(rankMap, x0, y0, cw, ch, W, R0, G0, B0, A0, bwThr) : P.kind === "bw" || P.kind === "silhouette" ? null : edgeField(rankMap, r, x0, y0, cw, ch, W, H, R0, G0, B0, A0, order.map(c => palette[c]));
+    const field = !precise ? null : bwThr ? bwField(rankMap, x0, y0, cw, ch, W, R0, G0, B0, A0, bwThr) : P.kind === "bw" || P.kind === "silhouette" ? null : edgeField(rankMap, r, x0, y0, cw, ch, W, H, R0, G0, B0, A0, order.map(c => palette[c]), bgInfo && { rgb: bgInfo, R: Rp, G: Gp, B: Bp, A: Ap }, Math.ceil(1.3 * f) + 1);
     const t = traceMask(mk, cw, ch, topts, field);
     if (!t.ops.length) continue;
     const pts = new Float32Array(t.pts.length);
-    for (let i = 0; i < t.pts.length; i += 2) { pts[i] = (t.pts[i] + x0) / f; pts[i + 1] = (t.pts[i + 1] + y0) / f; }
+    for (let i = 0; i < t.pts.length; i += 2) { pts[i] = (t.pts[i] + x0) / fx + ox; pts[i + 1] = (t.pts[i + 1] + y0) / fx + oy; }
     for (const o of t.ops) { if (o === 0) subpaths++; else if (o !== 3) nodes++; }
     layers.push({ rgb: palette[order[r]], ops: Uint8Array.from(t.ops), pts });
   }
   prog("Fertig", 1);
-  return { w: src.w, h: src.h, work: [W, H], layers, stats: { photoLike: (refinePalette.noise || 0) > 2 && layers.length >= 10, noise: +(refinePalette.noise || 0).toFixed(2), colors: layers.length, subpaths, nodes, bg: bgInfo } };
+  return { w: src0.w, h: src0.h, work: [W, H], layers, stats: { pixelBlock: blk ? blk.b : 0, photoLike: (refinePalette.noise || 0) > 2 && layers.length >= 10, noise: +(refinePalette.noise || 0).toFixed(2), colors: layers.length, subpaths, nodes, bg: bgInfo } };
 }
 
 // Flächenfarbe je Farbe: Median der Originalpixel, deren 5×5-Umgebung dieselbe Farbe hat
@@ -603,25 +702,47 @@ function bwField(rankMap, x0, y0, cw, ch, W, R0, G0, B0, A0, T) {
 
 // Kantenfeld für eine Ebene: 1 innen, 0 außen; an Kanten der Mischanteil zwischen Innen- und Außenfarbe
 // (aus den Originalpixeln) → Kontur liegt genau dort, wo das Original die Kante hat.
-function edgeField(rankMap, r, x0, y0, cw, ch, W, H, R0, G0, B0, A0, palR) {
+function edgeField(rankMap, r, x0, y0, cw, ch, W, H, R0, G0, B0, A0, palR, BG, rad) {
   const F = new Float32Array(cw * ch);
   const isIn = j => { const v = rankMap[j]; return v !== 255 && v >= r; };
+  // Suchradius wächst mit der Hochrechnung: der Farbübergang ist dann mehrere Arbeitspixel breit
+  const R2 = Math.max(2, rad | 0);
+  const offs = []; for (let dy = -R2; dy <= R2; dy++) for (let dx = -R2; dx <= R2; dx++) if ((dx || dy) && dx * dx + dy * dy <= R2 * R2 + 1) offs.push([dx, dy, dx * dx + dy * dy]);
+  offs.sort((p, q) => p[2] - q[2]);
+  // Nur Pixel nahe einer Ebenengrenze untersuchen (Integralbild der Grenzpixel)
+  const IW = cw + 1, I = new Uint32Array(IW * (ch + 1));
+  for (let y = 0; y < ch; y++) {
+    let row = 0; const gy = y + y0;
+    for (let x = 0; x < cw; x++) {
+      const gx = x + x0, j = gy * W + gx, o = isIn(j);
+      const bnd = (gx > 0 && isIn(j - 1) !== o) || (gx < W - 1 && isIn(j + 1) !== o) || (gy > 0 && isIn(j - W) !== o) || (gy < H - 1 && isIn(j + W) !== o);
+      row += bnd ? 1 : 0; I[(y + 1) * IW + x + 1] = I[y * IW + x + 1] + row;
+    }
+  }
+  const near = (x, y) => { const xa = Math.max(0, x - R2), xb = Math.min(cw, x + R2 + 1), ya = Math.max(0, y - R2), yb = Math.min(ch, y + R2 + 1); return I[yb * IW + xb] - I[ya * IW + xb] - I[yb * IW + xa] + I[ya * IW + xa] > 0; };
   for (let y = 0; y < ch; y++) {
     const gy = y + y0;
     for (let x = 0; x < cw; x++) {
       const gx = x + x0, j = gy * W + gx, own = isIn(j);
-      let best = -1, bestRes = Infinity;
+      if (!near(x, y)) { F[y * cw + x] = own ? 1 : 0; continue; }
+      let best = -1, bestRes = Infinity, found = 0;
       const cr = R0[j], cg = G0[j], cb = B0[j], a = A0[j] / 255;
-      for (let dy = -2; dy <= 2; dy++) {
-        const yy = gy + dy; if (yy < 0 || yy >= H) continue;
-        for (let dx = -2; dx <= 2; dx++) {
-          const xx = gx + dx; if (xx < 0 || xx >= W || (!dx && !dy)) continue;
+      for (const [dx, dy] of offs) {
+        const xx = gx + dx, yy = gy + dy; if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+        {
           const q = yy * W + xx; if (isIn(q) === own) continue;
+          if (++found > 8) break;
           // Gegenseite gefunden: Mischanteil bestimmen
           const inL = own ? rankMap[j] : rankMap[q], outL = own ? rankMap[q] : rankMap[j];
           let t, res;
-          if (outL === 255) { t = a; res = 0; }
-          else {
+          if (outL === 255) {
+            // Entfernter Hintergrund: Lage aus der Mischung zwischen Motivfarbe und ursprünglicher Hintergrundfarbe
+            if (BG && BG.A[j] > 250) {
+              const ci = palR[inL], co = BG.rgb, d0 = ci[0] - co[0], d1 = ci[1] - co[1], d2 = ci[2] - co[2], dd = d0 * d0 + d1 * d1 + d2 * d2;
+              if (dd >= 400) { const e0 = BG.R[j] - co[0], e1 = BG.G[j] - co[1], e2 = BG.B[j] - co[2]; t = (e0 * d0 + e1 * d1 + e2 * d2) / dd; const f0 = e0 - t * d0, f1 = e1 - t * d1, f2 = e2 - t * d2; res = f0 * f0 + f1 * f1 + f2 * f2; }
+              else { t = a; res = 0; }
+            } else { t = a; res = 0; }
+          } else {
             const ci = palR[inL], co = palR[outL];
             const d0 = ci[0] - co[0], d1 = ci[1] - co[1], d2 = ci[2] - co[2], dd = d0 * d0 + d1 * d1 + d2 * d2;
             if (dd < 400) { t = own ? 0.75 : 0.25; res = 1e6; }
@@ -669,7 +790,7 @@ function sliverColors(lab, W, H, k, maxWidth, C, transLab) {
   const kill = new Uint8Array(k); let nk = 0;
   for (let c = 0; c < k; c++) {
     const width = area[c] / Math.max(1, edge[c] / 2);
-    if (!(area[c] > 0 && width < maxWidth && area[c] < total * 0.2)) continue;
+    if (!(area[c] > 0 && width < maxWidth && area[c] < total * 0.6)) continue;
     // Nur echte Mischfarben auflösen – dünne Linien in eigener Farbe bleiben erhalten
     const p = C.subarray(c * 3, c * 3 + 3), ends = [];
     for (let q = 0; q < k; q++) if (q !== c && area[q] > area[c]) ends.push(C.subarray(q * 3, q * 3 + 3));

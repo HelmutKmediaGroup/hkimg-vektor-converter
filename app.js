@@ -1,6 +1,7 @@
 /* HKIMG Vektor-Converter – Oberfläche, Warteschlange, Vorschau, Download */
 import { PRESETS, PRESET_ORDER, startColors } from "./presets.js";
-import { FORMATS, render, rgbToCmyk, toSVG } from "./export.js";
+import { FORMATS, render, rgbToCmyk, layerCmyk, toSVG } from "./export.js";
+import { parseHouse, applyHouse } from "./house.js";
 import { ACCEPT } from "./decoders.js";
 
 const $ = id => document.getElementById(id);
@@ -9,9 +10,9 @@ const IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform 
 const MOBILE = IOS || /Android/i.test(navigator.userAgent) || matchMedia("(pointer:coarse)").matches;
 
 /* ---------- Einstellungen ---------- */
-const DEF = { motiv: "logo", preset: "hoch", colors: 24, threshold: 0, detail: 60, smooth: 50, bg: "auto", fmt: "eps", cmyk: false };
-let S = Object.assign({}, DEF);
-try { const o = JSON.parse(localStorage.getItem("hkimg-vektor") || "{}"); for (const k in DEF) if (k in o && typeof o[k] === typeof DEF[k]) S[k] = o[k]; } catch (e) { }
+const DEF = { motiv: "logo", preset: "hoch", colors: 24, threshold: 0, detail: 60, smooth: 50, bg: "auto", fmt: "eps", cmyk: false, house: [], houseOnly: false };
+let S = Object.assign({}, DEF, { house: [] });
+try { const o = JSON.parse(localStorage.getItem("hkimg-vektor") || "{}"); for (const k in DEF) if (k in o && typeof o[k] === typeof DEF[k] && Array.isArray(o[k]) === Array.isArray(DEF[k])) S[k] = Array.isArray(o[k]) ? o[k].filter(t => typeof t === "string").slice(0, 40) : o[k]; } catch (e) { }
 if (!PRESETS[S.preset]) S.preset = "hoch";
 const saveS = () => { try { localStorage.setItem("hkimg-vektor", JSON.stringify(S)); } catch (e) { } };
 
@@ -40,8 +41,8 @@ function syncUI() {
   const t = $("f-thr"); t.value = S.threshold; $("o-thr").textContent = S.threshold > 0 ? "+" + S.threshold : S.threshold; paintRange(t);
   const d = $("f-detail"); d.value = S.detail; $("o-detail").textContent = S.detail + " %"; paintRange(d);
   const s = $("f-smooth"); s.value = S.smooth; $("o-smooth").textContent = S.smooth + " %"; paintRange(s);
-  $("cs-cmyk").disabled = S.fmt === "svg";
-  if (S.fmt === "svg") $("cs-rgb").checked = true;
+  $("cs-cmyk").disabled = !!FORMATS[S.fmt].rgbOnly;
+  if (FORMATS[S.fmt].rgbOnly) $("cs-rgb").checked = true;
   notes();
 }
 
@@ -105,7 +106,7 @@ function listFoot() {
   $("b-zip").disabled = !zipOk; $("b-zip-top").disabled = !zipOk;
   $("b-zip").querySelector("span").textContent = done > 1 ? `Alle ${done} als ZIP herunterladen` : "Alle als ZIP herunterladen";
   $("b-dl").disabled = !(SEL && SEL.status === "done");
-  $("dl-hint").textContent = SEL && SEL.status === "done" ? `${FORMATS[S.fmt].ext.toUpperCase()} · ${S.cmyk && S.fmt !== "svg" ? "CMYK" : "RGB"}` : "";
+  $("dl-hint").textContent = SEL && SEL.status === "done" ? `${FORMATS[S.fmt].ext.toUpperCase()} · ${S.cmyk && !FORMATS[S.fmt].rgbOnly ? "CMYK" : "RGB"}` : "";
 }
 
 function removeFile(f) {
@@ -178,12 +179,10 @@ async function processFile(f, gen) {
       m => { if (!f.orgURL) setOrig(f, m.blob, m.w, m.h); },
       m => { f.aiMask = m.mask; });
     if (gen !== GEN) return;
-    f.model = res.result; f.ms = performance.now() - t0;
-    f.model.origW = f.ow || f.model.w; f.model.origH = f.oh || f.model.h;
+    f.raw = res.result; f.ms = performance.now() - t0;
+    f.raw.origW = f.ow || f.raw.w; f.raw.origH = f.oh || f.raw.h;
     f.status = "done";
-    if (f.svgURL) URL.revokeObjectURL(f.svgURL); if (f.pathURL) URL.revokeObjectURL(f.pathURL);
-    f.svgBlob = toSVG(f.model, baseName(f.name)); f.svgURL = URL.createObjectURL(f.svgBlob); f.pathURL = null;
-    f.out = null; await ensureOut(f);
+    await rebuild(f);
   } catch (e) {
     if (gen !== GEN) return;
     f.status = "err"; f.error = /abgebrochen/.test(e.message) ? "Abgebrochen" : e.message;
@@ -198,9 +197,46 @@ function setOrig(f, blob, w, h) {
   drawCard(f); if (f === SEL) showSel();
 }
 
+/* ---------- Hausfarben ---------- */
+const houseList = () => S.house.map(parseHouse).filter(h => h && !h.error);
+function withHouse(raw) { const L = houseList(); return L.length ? applyHouse(raw, L, S.houseOnly ? Infinity : 20) : raw; }
+// Modell mit Hausfarben neu aufbauen (ohne neu nachzuzeichnen)
+async function rebuild(f) {
+  f.model = withHouse(f.raw);
+  if (f.svgURL) URL.revokeObjectURL(f.svgURL); if (f.pathURL) URL.revokeObjectURL(f.pathURL);
+  f.svgBlob = toSVG(f.model, baseName(f.name)); f.svgURL = URL.createObjectURL(f.svgBlob); f.pathURL = null;
+  f.out = null; await ensureOut(f);
+}
+function drawHouse() {
+  const el = $("house-list");
+  el.innerHTML = S.house.map((t, i) => {
+    const h = parseHouse(t);
+    if (!h || h.error) return `<span class="hchip bad" title="${escH(h ? h.error : "")}">${escH(t)}<button type="button" data-i="${i}" aria-label="Entfernen">×</button></span>`;
+    const hex = "#" + h.rgb.map(v => v.toString(16).padStart(2, "0")).join("").toUpperCase();
+    return `<span class="hchip" title="${escH((h.name ? h.name + " · " : "") + hex + (h.cmyk ? " · CMYK " + h.cmyk.join("/") + " (fest)" : " · CMYK nach FOGRA39"))}"><i style="background:${hex}"></i>${escH(h.label)}<button type="button" data-i="${i}" aria-label="Entfernen">×</button></span>`;
+  }).join("");
+  $("w-house-mode").hidden = !S.house.length;
+  $("house-only").checked = S.houseOnly;
+}
+const escH = t => String(t).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+async function houseChanged() {
+  saveS(); drawHouse();
+  for (const f of FILES) if (f.status === "done") { await rebuild(f); drawCard(f); }
+  if (SEL) showSel(); listFoot();
+}
+function addHouse() {
+  const inp = $("house-in"), parts = inp.value.split(/\n|;(?![^(]*\))/).map(t => t.trim()).filter(Boolean);
+  if (!parts.length) return;
+  const bad = parts.map(parseHouse).find(h => h && h.error);
+  $("house-err").textContent = bad ? bad.error + ". Beispiele: #C8102E · 0/100/80/0 · Rot: 0/100/80/0 #C8102E" : "";
+  if (bad) return;
+  S.house.push(...parts); inp.value = ""; houseChanged();
+}
+
 async function ensureOut(f) {
-  const key = S.fmt + (S.cmyk && S.fmt !== "svg" ? "c" : "r");
+  const key = S.fmt + (S.cmyk && !FORMATS[S.fmt].rgbOnly ? "c" : "r");
   if (f.out && f.outKey === key) return f.out;
+  if (!f.model) f.model = withHouse(f.raw);
   const title = baseName(f.name);
   f.out = S.fmt === "svg" ? f.svgBlob : await render(f.model, S.fmt, title, S.cmyk);
   f.outKey = key;
@@ -234,7 +270,7 @@ function showSel(changed) {
   setK("k-orig", fmtBytes(f.size), f.ow ? `${fmtN(f.ow)} × ${fmtN(f.oh)} px · ${extName(f.name)}` : extName(f.name));
   if (f.status === "done") {
     const st = f.model.stats, fm = FORMATS[S.fmt];
-    setK("k-size", f.out ? fmtBytes(f.out.size) : "…", `${fm.ext.toUpperCase()} · ${S.cmyk && S.fmt !== "svg" ? "CMYK FOGRA39" : "RGB"}`);
+    setK("k-size", f.out ? fmtBytes(f.out.size) : "…", `${fm.ext.toUpperCase()} · ${S.cmyk && !FORMATS[S.fmt].rgbOnly ? "CMYK FOGRA39" : "RGB"}`);
     setK("k-col", String(st.colors), PRESETS[S.preset].label);
     setK("k-path", fmtN(st.subpaths), fmtN(st.nodes) + " Ankerpunkte");
     const mm = v => (v * 25.4 / 72).toLocaleString("de-DE", { maximumFractionDigits: 0 });
@@ -252,11 +288,12 @@ function showSel(changed) {
 }
 
 function swatches(f) {
-  const el = $("swatches"); const cm = S.cmyk && S.fmt !== "svg";
+  const el = $("swatches"); const cm = S.cmyk && !FORMATS[S.fmt].rgbOnly;
   el.innerHTML = f.model.layers.slice(0, 24).map(L => {
     const hex = "#" + L.rgb.map(v => v.toString(16).padStart(2, "0")).join("").toUpperCase();
-    const t = cm ? rgbToCmyk(L.rgb).join("/") : hex;
-    return `<span class="chipc" title="${hex} · CMYK ${rgbToCmyk(L.rgb).join(" / ")}"><i style="background:${hex}"></i>${t}</span>`;
+    const t = (L.house && L.house.name ? L.house.name + " · " : "") + (cm ? layerCmyk(L).join("/") : hex);
+    const tip = hex + " · CMYK " + layerCmyk(L).join(" / ") + (L.house ? (L.cmyk ? " (Hausfarbe, fester Wert)" : " (Hausfarbe)") : "");
+    return `<span class="chipc${L.house ? " house" : ""}" title="${tip}"><i style="background:${hex}"></i>${escH(t)}</span>`;
   }).join("") + (f.model.layers.length > 24 ? `<span class="chipc">+${f.model.layers.length - 24}</span>` : "");
 }
 
@@ -272,6 +309,8 @@ const NI = {
 function notes() {
   const n = [];
   if (S.fmt === "svg") n.push(["info", "SVG kennt kein CMYK. Die SVG-Datei wird immer in RGB gespeichert."]);
+  if (S.fmt === "emf") n.push(["info", "EMF ist für Word, PowerPoint und Excel gedacht (Office zeigt EPS seit 2017 nicht mehr an). EMF speichert nur RGB."]);
+  if (S.fmt === "eps") n.push(["info", "Das EPS enthält ein Vorschaubild für Layout-Programme. Für Word und PowerPoint bitte EMF oder SVG wählen: Office kann EPS nicht mehr einfügen."]);
   if (S.motiv === "foto" && S.bg !== "ai" && S.bg !== "keep") n.push(["info", "Tipp für Fotos: Hintergrund auf „KI-Freistellung“ stellen."]);
   if (S.bg === "ai") n.push(["info", "KI-Freistellung läuft direkt auf diesem Gerät. Beim ersten Einsatz wird das Modell (88 MB) einmalig vom eigenen Server geladen, danach funktioniert sie offline."]);
   if (S.motiv === "foto" && (PRESETS[S.preset].kind === "color") && S.colors > 32) n.push(["warn", "Fotos werden als Farbflächen nachgebaut. Viele Farben ergeben große Dateien und lange Rechenzeiten."]);
@@ -448,6 +487,12 @@ for (const [id, key, out] of [["f-colors", "colors"], ["f-thr", "threshold"], ["
 }
 $("f-bg").addEventListener("change", () => { S.bg = $("f-bg").value; retrace(0); });
 $("f-fmt").addEventListener("change", () => { S.fmt = $("f-fmt").value; reformat(); });
+$("house-add").addEventListener("click", addHouse);
+$("house-in").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); addHouse(); } });
+$("house-in").addEventListener("input", () => { $("house-err").textContent = ""; });
+$("house-list").addEventListener("click", e => { const b = e.target.closest("button[data-i]"); if (!b) return; S.house.splice(+b.dataset.i, 1); houseChanged(); });
+$("house-only").addEventListener("change", e => { S.houseOnly = e.target.checked; houseChanged(); });
+drawHouse();
 document.querySelectorAll("input[name=cs]").forEach(r => r.addEventListener("change", () => { S.cmyk = r.value === "cmyk"; reformat(); }));
 
 /* ---------- Dateien annehmen ---------- */
