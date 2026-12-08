@@ -105,7 +105,7 @@ Was die App macht
    - Schriften Montserrat, Inter, IBM Plex Mono: SIL Open Font License 1.1
 
 Dateien: index.html, app.js, worker.js, tracer.js, ki.js, decoders.js,
-export.js, presets.js, house.js, cmyk-lut.js, fonts.css, manifest.webmanifest, sw.js,
+export.js, presets.js, house.js, planar.js, cmyk-lut.js, fonts.css, manifest.webmanifest, sw.js,
 LIESMICH.txt, icon-192.png, icon-512.png, icon-maskable-512.png,
 apple-touch-icon.png, favicon-64.png,
 vendor/ (utif.mjs, jpx.mjs, jxl.mjs, jxl_dec.wasm, jszip.min.js,
