@@ -663,7 +663,7 @@ if("serviceWorker" in navigator&&location.protocol!=="file:"){
 /* Auswahllisten als Glas-Menü. Wert wird wie bei der normalen Auswahl gesetzt und per change-Ereignis gemeldet. */
 (()=>{
   if(!matchMedia("(hover:hover) and (pointer:fine)").matches)return;
-  let dd=null,cur=null,items=[],act=-1;
+  let dd=null,cur=null,items=[],act=-1,t0=0;
   const close=(refocus)=>{if(!dd)return;dd.remove();dd=null;const c=cur;cur=null;document.removeEventListener("keydown",onKey,true);if(refocus&&c)c.focus()};
   const pick=i=>{const it=items[i];if(!it||it.dis)return;const s=cur;if(s.selectedIndex!==it.idx){s.selectedIndex=it.idx;s.dispatchEvent(new Event("input",{bubbles:true}));s.dispatchEvent(new Event("change",{bubbles:true}))}close(true)};
   const setAct=i=>{if(act>=0&&items[act])items[act].el.classList.remove("g-act");act=i;if(i>=0&&items[i]){items[i].el.classList.add("g-act");items[i].el.scrollIntoView({block:"nearest"})}};
@@ -682,7 +682,7 @@ if("serviceWorker" in navigator&&location.protocol!=="file:"){
       const it={el,idx:idx++,dis:o.disabled||grpDis};if(it.dis)el.classList.add("g-dis");if(o.selected){el.classList.add("g-sel");el.setAttribute("aria-selected","true")}
       const n=items.length;el.addEventListener("mousemove",()=>{if(act!==n&&!it.dis)setAct(n)});el.addEventListener("click",()=>pick(n));items.push(it);dd.appendChild(el)};
     for(const c of s.children){if(c.tagName==="OPTGROUP"){const g=document.createElement("div");g.className="g-g";g.textContent=c.label;dd.appendChild(g);for(const o of c.children)add(o,c.disabled)}else add(c,false)}
-    document.body.appendChild(dd);
+    document.body.appendChild(dd);t0=performance.now();
     const r=s.getBoundingClientRect(),vh=innerHeight,below=vh-r.bottom-12,above=r.top-12,h=dd.scrollHeight;
     dd.style.left=Math.max(8,Math.min(r.left,innerWidth-Math.max(r.width,180)-8))+"px";dd.style.width=r.width+"px";
     if(h<=below||below>=above){dd.style.top=(r.bottom+6)+"px";dd.style.maxHeight=Math.max(120,below)+"px"}
@@ -691,12 +691,12 @@ if("serviceWorker" in navigator&&location.protocol!=="file:"){
     document.addEventListener("keydown",onKey,true);
   };
   document.querySelectorAll("select").forEach(s=>{
-    s.addEventListener("mousedown",e=>{if(e.button!==0||s.disabled)return;e.preventDefault();s.focus();cur===s?close():open(s)});
+    s.addEventListener("mousedown",e=>{if(e.button!==0||s.disabled)return;e.preventDefault();s.focus({preventScroll:true});cur===s?close():open(s)});
     s.addEventListener("keydown",e=>{if(dd)return;if(e.key===" "||e.key==="Enter"||e.key==="F4"||(e.altKey&&(e.key==="ArrowDown"||e.key==="ArrowUp"))){e.preventDefault();open(s)}});
   });
   document.addEventListener("mousedown",e=>{if(dd&&!dd.contains(e.target)&&e.target!==cur)close()},true);
   addEventListener("resize",()=>close());addEventListener("blur",()=>close());
-  document.addEventListener("scroll",e=>{if(dd&&!dd.contains(e.target))close()},true);
+  document.addEventListener("scroll",e=>{if(dd&&!dd.contains(e.target)&&performance.now()-t0>250)close()},true);
 })();
 </script>
 </body>
